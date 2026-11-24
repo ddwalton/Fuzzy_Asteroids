@@ -36,24 +36,26 @@ def build_aim_fis_rules(theta_var, btime_var, turn_out, fire_out):
 def build_evasion_fis_rules(threat_var, lon_var, lat_var, turn_out, thrust_out):
     """
     Node 3 (Child of Threat FIS): Steers laterally under M/H threat,
-    but fires emergency thrust only when threat_level is High (H).
+    applies moderate thrust under M threat, and fires strong thrust under H threat.
     """
     return (
         # Low threat: coast with zero evasive steering or thrust
         ctrl.Rule(threat_var["L"], (turn_out["Z"], thrust_out["Z"])),
-
-        # Moderate threat: gentle lateral sidestep only, no thrust surge
-        ctrl.Rule(threat_var["M"], thrust_out["Z"]),
 
         # Medium/High threat: steer along lateral escape
         ctrl.Rule((threat_var["M"] | threat_var["H"]) & lat_var["N"], turn_out["N"]),
         ctrl.Rule((threat_var["M"] | threat_var["H"]) & lat_var["Z"], turn_out["Z"]),
         ctrl.Rule((threat_var["M"] | threat_var["H"]) & lat_var["P"], turn_out["P"]),
 
-        # High threat only: emergency longitudinal thrust
-        ctrl.Rule(threat_var["H"] & lon_var["N"], thrust_out["N"]),
-        ctrl.Rule(threat_var["H"] & lon_var["Z"], thrust_out["Z"]),
-        ctrl.Rule(threat_var["H"] & lon_var["P"], thrust_out["P"]),
+        # Moderate threat: gentle longitudinal thrust to start clearing early
+        ctrl.Rule(threat_var["M"] & lon_var["N"], thrust_out["NS"]),
+        ctrl.Rule(threat_var["M"] & lon_var["Z"], thrust_out["Z"]),
+        ctrl.Rule(threat_var["M"] & lon_var["P"], thrust_out["PS"]),
+
+        # High threat: full longitudinal thrust (and forward arc thrust if dead-on)
+        ctrl.Rule(threat_var["H"] & lon_var["N"], thrust_out["NL"]),
+        ctrl.Rule(threat_var["H"] & lon_var["Z"], thrust_out["PS"]),
+        ctrl.Rule(threat_var["H"] & lon_var["P"], thrust_out["PL"]),
     )
 
 

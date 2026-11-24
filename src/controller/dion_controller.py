@@ -78,23 +78,23 @@ class DionController(KesslerController):
     )
 
     GA_PARAM_BOUNDS = (
-        (1.0, 8.0),
-        (10.0, 200.0),
-        (0.5, 6.0),
-        (1.0, 50.0),
-        (0.05, 2.0),
-        (0.0, 25.0),
-        (0.05, 0.8),
-        (0.15, 1.2),
-        (0.4, 2.5),
-        (10.0, 140.0),
-        (25.0, 220.0),
-        (0.2, 3.0),
-        (0.6, 5.0),
-        (0.02, 0.6),
-        (0.2, 2.5),
-        (10.0, 150.0),
-        (60.0, 300.0),
+        (2.2, 8.0),    # max_lookahead (keep >= 2.2s so Threat FIS sees incoming rocks in time)
+        (10.0, 200.0), # cpa_dist_threshold
+        (0.8, 6.0),    # cpa_time_threshold
+        (1.0, 50.0),   # clearance_damping
+        (0.05, 2.0),   # time_damping
+        (0.0, 25.0),   # threat_target_weight
+        (0.05, 0.8),   # aim_zero_width
+        (0.15, 1.2),   # aim_small_peak
+        (0.4, 2.5),    # aim_large_peak
+        (15.0, 140.0), # evade_close_d_max
+        (30.0, 220.0), # evade_mid_d_peak
+        (0.3, 3.0),    # evade_soon_t_max
+        (0.8, 5.0),    # evade_later_t_peak
+        (0.02, 0.4),   # evade_lat_deadband
+        (0.2, 1.0),    # evade_lat_peak (matches normalized [-1, 1] lateral_escape)
+        (10.0, 150.0), # mine_safety_radius
+        (60.0, 300.0), # mine_trigger_radius
     )
 
     def __init__(self, chromosome: Optional[Sequence[float]] = None):
@@ -185,7 +185,7 @@ class DionController(KesslerController):
         t_var = ctrl.Antecedent(t_univ, "min_t_cpa")
         threat_out = ctrl.Consequent(threat_univ, "threat_level")
 
-        d_var["N"] = self._safe_trimf(d_univ, [-close_max, 0.0, close_max])
+        d_var["N"] = self._safe_trimf(d_univ, [-close_max, -close_max, close_max])
         d_var["M"] = self._safe_trimf(d_univ, [close_max * 0.5, mid_peak, far_peak])
         d_var["F"] = self._safe_trimf(d_univ, [mid_peak, far_peak, self._d_max])
 
@@ -193,9 +193,9 @@ class DionController(KesslerController):
         t_var["M"] = self._safe_trimf(t_univ, [soon_max * 0.5, later_peak, self._t_max])
         t_var["L"] = self._safe_trimf(t_univ, [later_peak, self._t_max, self._t_max])
 
-        threat_out["L"] = self._safe_trimf(threat_univ, [0.0, 0.0, 0.35])
-        threat_out["M"] = self._safe_trimf(threat_univ, [0.2, 0.5, 0.8])
-        threat_out["H"] = self._safe_trimf(threat_univ, [0.65, 1.0, 1.0])
+        threat_out["L"] = self._safe_trimf(threat_univ, [0.0, 0.0, 0.30])
+        threat_out["M"] = self._safe_trimf(threat_univ, [0.15, 0.45, 0.75])
+        threat_out["H"] = self._safe_trimf(threat_univ, [0.55, 0.90, 1.0])
 
         self._threat_sim = ctrl.ControlSystemSimulation(
             ctrl.ControlSystem(build_threat_fis_rules(d_var, t_var, threat_out))
@@ -268,9 +268,11 @@ class DionController(KesslerController):
         ev_turn_out["Z"] = self._safe_trimf(turn_univ, [-20.0, 0.0, 20.0])
         ev_turn_out["P"] = self._safe_trimf(turn_univ, [0.0, 180.0, 180.0])
 
-        thrust_out["N"] = self._safe_trimf(thrust_univ, [-480.0, -480.0, 0.0])
-        thrust_out["Z"] = self._safe_trimf(thrust_univ, [-60.0, 0.0, 60.0])
-        thrust_out["P"] = self._safe_trimf(thrust_univ, [0.0, 480.0, 480.0])
+        thrust_out["NL"] = self._safe_trimf(thrust_univ, [-480.0, -480.0, -240.0])
+        thrust_out["NS"] = self._safe_trimf(thrust_univ, [-280.0, -140.0, 0.0])
+        thrust_out["Z"]  = self._safe_trimf(thrust_univ, [-40.0, 0.0, 40.0])
+        thrust_out["PS"] = self._safe_trimf(thrust_univ, [0.0, 140.0, 280.0])
+        thrust_out["PL"] = self._safe_trimf(thrust_univ, [240.0, 480.0, 480.0])
 
         self._evasion_sim = ctrl.ControlSystemSimulation(
             ctrl.ControlSystem(build_evasion_fis_rules(threat_in_ev, lon_var, lat_var, ev_turn_out, thrust_out))
@@ -455,6 +457,8 @@ class DionController(KesslerController):
                 threat_urgency = 1.0 / ((max(d_cpa, 0.0) + self.clearance_damping) * (t_cpa + self.time_damping))
                 repel_vec += push_dir * threat_urgency
 
+        # Treat active deployed mines as high-priority exclusion zones
+        mine_repel_dist = max(self.cpa_dist_threshold, 120.0)
         for mine in getattr(game_state, "mines", ()):
             mine_obs = self._mine_to_obstacle(mine)
             t_cpa, d_cpa, r0, closest_offset = self.compute_cpa(ship_state, mine_obs, game_state.map_size)
@@ -462,11 +466,17 @@ class DionController(KesslerController):
                 min_d_cpa = d_cpa
                 min_t_cpa = t_cpa
 
-            if d_cpa < self.cpa_dist_threshold and t_cpa < self.cpa_time_threshold:
-                push_dir = -closest_offset if np.linalg.norm(closest_offset) > 1e-3 else -r0
+            if d_cpa < mine_repel_dist and t_cpa <= self.max_lookahead:
+                if np.linalg.norm(closest_offset) > 1e-3:
+                    push_dir = -closest_offset
+                elif np.linalg.norm(r0) > 1e-3:
+                    push_dir = -r0
+                else:
+                    # Directly on top of a newly spawned mine: flee straight ahead
+                    push_dir = forward_vec.copy()
                 push_dir /= (np.linalg.norm(push_dir) + 1e-6)
-                threat_urgency = 1.0 / ((max(d_cpa, 0.0) + self.clearance_damping) * (t_cpa + self.time_damping))
-                repel_vec += push_dir * threat_urgency
+                mine_urgency = 5.0 / ((max(d_cpa, 0.0) + self.clearance_damping * 0.5) * (t_cpa + 0.25))
+                repel_vec += push_dir * mine_urgency
 
         self.closest_asteroid = best_target
         self.target_dist = best_target_dist if best_target is not None else 0.0
@@ -500,14 +510,29 @@ class DionController(KesslerController):
             self.threat_level,
         ) = self.evaluate_fis_tree()
 
+        # Deadzone the Low-threat centroid floor (0.25) so low threat gives 100% aiming
+        evasion_blend = float(np.clip((self.threat_level - 0.25) / 0.55, 0.0, 1.0))
         blended_turn_rate = (
-            (1.0 - self.threat_level) * self.aim_turn_rate
-            + self.threat_level * self.evade_turn_rate
+            (1.0 - evasion_blend) * self.aim_turn_rate
+            + evasion_blend * self.evade_turn_rate
         )
         self.turn_rate = float(np.clip(blended_turn_rate, *ship_state.turn_rate_range))
-        self.thrust = float(np.clip(thrust_cmd, *ship_state.thrust_range))
+
+        # Apply FIS thrust directly once above the low-threat deadzone; damp drift otherwise
+        active_thrust = thrust_cmd if evasion_blend > 0.0 else 0.0
+        forward_speed = float(np.dot(self.ship_vel, forward_vec))
+        braking_thrust = -1.2 * forward_speed * (1.0 - evasion_blend)
+        self.thrust = float(np.clip(active_thrust + braking_thrust, *ship_state.thrust_range))
+
         self.fire = bool(fire_cmd and ship_state.can_fire)
-        self.drop_mine = bool(mine_cmd and ship_state.mine_cooldown <= 0.0 and ship_state.mines_remaining > 0)
+        
+        ship_speed = float(np.linalg.norm(self.ship_vel))
+        self.drop_mine = bool(
+            mine_cmd
+            and ship_speed >= 75.0
+            and ship_state.mine_cooldown <= 0.0
+            and ship_state.mines_remaining > 0
+        )
 
         return self.thrust, self.turn_rate, self.fire, self.drop_mine
 
