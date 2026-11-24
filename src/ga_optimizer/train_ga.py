@@ -6,13 +6,13 @@ Genetic Algorithm optimizer for DionController's chromosome in Kessler Game.
 from __future__ import annotations
 
 import json
+from pathlib import Path
+import sys
 import time
 from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
 from kesslergame import Scenario, TrainerEnvironment
-from pathlib import Path
-import sys
 
 _ROOT_DIR = Path(__file__).resolve().parent.parent
 _CTRL_DIR = _ROOT_DIR / "controller"
@@ -22,6 +22,7 @@ for _p in (str(_ROOT_DIR), str(_CTRL_DIR)):
 
 from dion_controller import DionController
 from graphics_both import GraphicsBoth  # noqa: F401
+
 
 def build_training_scenarios() -> List[Scenario]:
     """
@@ -59,23 +60,25 @@ def build_training_scenarios() -> List[Scenario]:
     ]
 
 
-def _extract_metrics(score, scenario: Scenario) -> Dict[str, float]:
+def _extract_metrics(team_score, scenario: Scenario) -> Dict[str, float]:
     """
-    Safely pulls performance metrics from a Kessler Game Score object across versions.
+    Safely pulls performance metrics from a Kessler Game team score object across versions.
     """
     asteroids_hit = float(
-        getattr(score, "asteroids_hit", getattr(score, "asteroids_destroyed", 0.0))
+        getattr(team_score, "asteroids_hit", getattr(team_score, "asteroids_destroyed", 0.0))
     )
-    bullets_hit = float(getattr(score, "bullets_hit", 0.0))
-    bullets_fired = float(getattr(score, "bullets_fired", 0.0))
-    deaths = float(getattr(score, "deaths", 0.0))
-    sim_time = float(getattr(score, "sim_time", scenario.time_limit))
+    bullets_hit = float(getattr(team_score, "bullets_hit", 0.0))
+    bullets_fired = float(getattr(team_score, "bullets_fired", 0.0))
+    deaths = float(getattr(team_score, "deaths", 0.0))
+    sim_time = float(getattr(team_score, "sim_time", scenario.time_limit))
 
-    accuracy = (bullets_hit / bullets_fired) if bullets_fired > 0.0 else 0.0
-    time_remaining_ratio = max(0.0, (scenario.time_limit - sim_time) / max(scenario.time_limit, 1e-6))
+    accuracy = float(getattr(team_score, "accuracy", bullets_hit / bullets_fired if bullets_fired > 0.0 else 0.0))
+    time_remaining_ratio = max(0.0, (scenario.time_limit - sim_time) / max(float(scenario.time_limit), 1e-6))
 
     return {
         "asteroids_hit": asteroids_hit,
+        "bullets_fired": bullets_fired,
+        "bullets_hit": bullets_hit,
         "accuracy": accuracy,
         "deaths": deaths,
         "time_remaining_ratio": time_remaining_ratio,
@@ -89,23 +92,21 @@ def evaluate_chromosome(
     accuracy_weight: float = 5.0,
     death_penalty: float = 8.0,
     clear_bonus_weight: float = 10.0,
+    verbose: bool = False,
 ) -> float:
     """
     Runs DionController(chromosome) across all training scenarios and returns mean fitness.
-    Rewards asteroid destruction and fast clears while penalizing deaths moderately
-    to encourage controlled, high-score risk-taking under a time limit.
     """
     total_fitness = 0.0
 
     for scenario in scenarios:
         controller = DionController(chromosome=chromosome)
-        _, perf_data = trainer.run(
+        score, _ = trainer.run(
             scenario=scenario,
             controllers=[controller],
         )
 
-        # perf_data.teams is typically a list of team score objects; handle both list/dict shapes
-        teams = getattr(perf_data, "teams", perf_data)
+        teams = getattr(score, "teams", score)
         team_score = teams[0] if isinstance(teams, (list, tuple)) else teams
         metrics = _extract_metrics(team_score, scenario)
 
@@ -117,13 +118,20 @@ def evaluate_chromosome(
         )
         total_fitness += scenario_fitness
 
+        if verbose:
+            print(
+                f"  [{scenario.name}] hits={metrics['asteroids_hit']:.0f}, "
+                f"shots={metrics['bullets_fired']:.0f}, acc={metrics['accuracy']:.2f}, "
+                f"deaths={metrics['deaths']:.0f}, fit={scenario_fitness:.2f}"
+            )
+
     return float(total_fitness / max(len(scenarios), 1))
 
 
 class ChromosomeGA:
     """
-    Real-valued Genetic Algorithm with tournament selection, arithmetic/BLX-alpha
-    crossover, non-uniform Gaussian mutation, and elitism.
+    Real-valued Genetic Algorithm with tournament selection, BLX-alpha crossover,
+    annealed Gaussian mutation, and elitism.
     """
 
     def __init__(
@@ -151,14 +159,13 @@ class ChromosomeGA:
         self.crossover_rate = crossover_rate
         self.mutation_rate = mutation_rate
         self.mutation_sigma = mutation_sigma
-        self.elite_count = min(elite_count, pop_size - 1)
+        self.elite_count = min(elite_count, max(pop_size - 1, 0))
         self.tournament_size = min(tournament_size, pop_size)
         self.rng = np.random.default_rng(rng_seed)
 
     def init_population(self) -> np.ndarray:
         pop = self.rng.uniform(self.lower, self.upper, size=(self.pop_size, self.num_genes))
         if self.seed_chromosome is not None and len(self.seed_chromosome) == self.num_genes:
-            # Seed the first individual with DEFAULT_CHROMOSOME so evolution starts from a known baseline
             pop[0] = np.clip(self.seed_chromosome, self.lower, self.upper)
         return pop
 
@@ -171,7 +178,6 @@ class ChromosomeGA:
         if self.rng.random() > self.crossover_rate:
             return parent_a.copy(), parent_b.copy()
 
-        # Blend crossover (BLX-alpha with alpha=0.3)
         alpha = 0.3
         diff = np.abs(parent_a - parent_b)
         low = np.minimum(parent_a, parent_b) - alpha * diff
@@ -186,7 +192,6 @@ class ChromosomeGA:
 
     def _mutate(self, individual: np.ndarray, generation: int) -> np.ndarray:
         mutated = individual.copy()
-        # Anneal step size slightly across generations for fine-tuning late in training
         progress = generation / max(self.generations - 1, 1)
         scale = self.mutation_sigma * (1.0 - 0.5 * progress)
 
@@ -239,7 +244,6 @@ class ChromosomeGA:
                 f"{elapsed:.1f}s"
             )
 
-            # Carry top elites forward unchanged
             elite_indices = np.argsort(fitnesses)[::-1][: self.elite_count]
             next_pop: List[np.ndarray] = [pop[i].copy() for i in elite_indices]
 
@@ -262,22 +266,25 @@ def main() -> None:
             "frequency": 30.0,
             "graphics_type": None,
             "graphics_obj": None,
-            "realtime_multiplier": 0,  # run unthrottled as fast as CPU allows
+            "realtime_multiplier": 0,
             "perf_tracker": True,
         }
     )
     scenarios = build_training_scenarios()
 
+    print("Baseline DEFAULT_CHROMOSOME diagnostics:")
+    evaluate_chromosome(DionController.DEFAULT_CHROMOSOME, trainer, scenarios, verbose=True)
+
     ga = ChromosomeGA(
         bounds=DionController.GA_PARAM_BOUNDS,
         seed_chromosome=DionController.DEFAULT_CHROMOSOME,
-        pop_size=24,
-        generations=25,
+        pop_size=2,
+        generations=1,
         crossover_rate=0.8,
         mutation_rate=0.25,
         mutation_sigma=0.15,
-        elite_count=2,
-        tournament_size=3,
+        elite_count=1,
+        tournament_size=2,
         rng_seed=42,
     )
 

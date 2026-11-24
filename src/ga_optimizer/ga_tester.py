@@ -5,15 +5,41 @@ Genetic Algorithm trainer for DionController using Kessler Game scenarios.
 
 from __future__ import annotations
 
+import argparse
+from concurrent.futures import ProcessPoolExecutor
 import json
+import os
+from pathlib import Path
+import sys
 import time
-from typing import Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+_ROOT_DIR = Path(__file__).resolve().parent.parent
+_CTRL_DIR = _ROOT_DIR / "controller"
+for _p in (str(_ROOT_DIR), str(_CTRL_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import numpy as np
 from kesslergame import GraphicsType, KesslerGame, Scenario, TrainerEnvironment
 
 from dion_controller import DionController
 from graphics_both import GraphicsBoth  # noqa: F401
+
+# Per-worker state initialized once per process in ProcessPoolExecutor
+_WORKER_TRAINER: Optional[TrainerEnvironment] = None
+_WORKER_SCENARIOS: Optional[Sequence[Scenario]] = None
+_WORKER_WEIGHTS: Tuple[float, float, float] = (5.0, 8.0, 10.0)
+
+
+def _default_train_settings() -> Dict:
+    return {
+        "perf_tracker": True,
+        "graphics_type": None,
+        "graphics_obj": None,
+        "realtime_multiplier": 0,
+        "frequency": 30,
+    }
 
 
 def build_training_scenarios() -> List[Scenario]:
@@ -95,6 +121,92 @@ def evaluate_chromosome(
     return float(total_fitness / max(len(scenarios), 1))
 
 
+def _init_worker(
+    scenarios: Sequence[Scenario],
+    trainer_settings: Dict,
+    weights: Tuple[float, float, float],
+) -> None:
+    """
+    Initializes process-local trainer and scenario data once per worker process.
+    """
+    global _WORKER_TRAINER, _WORKER_SCENARIOS, _WORKER_WEIGHTS
+
+    for _p in (str(_ROOT_DIR), str(_CTRL_DIR)):
+        if _p not in sys.path:
+            sys.path.insert(0, _p)
+
+    _WORKER_TRAINER = TrainerEnvironment(settings=trainer_settings)
+    _WORKER_SCENARIOS = scenarios
+    _WORKER_WEIGHTS = weights
+
+
+def _eval_worker_chromosome(chromosome: List[float]) -> float:
+    """
+    Worker entry point used by ProcessPoolExecutor to score a single chromosome.
+    """
+    assert _WORKER_TRAINER is not None and _WORKER_SCENARIOS is not None
+    acc_w, death_p, clear_w = _WORKER_WEIGHTS
+    return evaluate_chromosome(
+        chromosome=chromosome,
+        trainer=_WORKER_TRAINER,
+        scenarios=_WORKER_SCENARIOS,
+        accuracy_weight=acc_w,
+        death_penalty=death_p,
+        clear_bonus_weight=clear_w,
+    )
+
+
+def _save_checkpoint(
+    checkpoint_path: str,
+    generation: int,
+    gen_best_fitness: float,
+    best_fitness: float,
+    best_chromosome: np.ndarray,
+    population: np.ndarray,
+) -> None:
+    """
+    Persists full GA progress every generation (atomic-friendly write via temp file).
+    """
+    ckpt_file = Path(checkpoint_path)
+    ckpt_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_file = ckpt_file.with_suffix(ckpt_file.suffix + ".tmp")
+
+    payload: Dict[str, Any] = {
+        "last_completed_generation": int(generation),
+        "generation_best_fitness": float(gen_best_fitness),
+        "best_fitness": float(best_fitness),
+        "param_names": list(DionController.GA_PARAM_NAMES),
+        "chromosome": best_chromosome.tolist(),
+        "best_chromosome": best_chromosome.tolist(),
+        "population": population.tolist(),
+    }
+
+    with open(tmp_file, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+    os.replace(tmp_file, ckpt_file)
+
+
+def _load_checkpoint(resume_path: str) -> Optional[Dict[str, Any]]:
+    """
+    Loads an existing checkpoint JSON if present; returns None if not found.
+    """
+    ckpt_file = Path(resume_path)
+    if not ckpt_file.exists():
+        print(f"Checkpoint not found at '{resume_path}' — starting fresh.")
+        return None
+
+    with open(ckpt_file, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    saved_names = data.get("param_names")
+    if saved_names is not None and list(saved_names) != list(DionController.GA_PARAM_NAMES):
+        raise ValueError(
+            "Checkpoint parameter names do not match DionController.GA_PARAM_NAMES."
+        )
+
+    return data
+
+
 class ChromosomeGA:
     """
     Real-valued Genetic Algorithm for evolving DionController chromosomes.
@@ -112,6 +224,7 @@ class ChromosomeGA:
         elite_count: int = 2,
         tournament_size: int = 3,
         rng_seed: int = 42,
+        num_workers: int | None = None,
     ):
         self.bounds = np.asarray(bounds, dtype=float)
         self.lower = self.bounds[:, 0]
@@ -129,11 +242,49 @@ class ChromosomeGA:
         self.tournament_size = min(tournament_size, pop_size)
         self.rng = np.random.default_rng(rng_seed)
 
+        cpu_total = os.cpu_count() or 1
+        self.num_workers = max(1, min(num_workers or cpu_total, pop_size))
+
     def init_population(self) -> np.ndarray:
         pop = self.rng.uniform(self.lower, self.upper, size=(self.pop_size, self.num_genes))
         if self.seed_chromosome is not None and len(self.seed_chromosome) == self.num_genes:
             pop[0] = np.clip(self.seed_chromosome, self.lower, self.upper)
         return pop
+
+    def _restore_state(
+        self, checkpoint: Dict[str, Any]
+    ) -> Tuple[int, np.ndarray, np.ndarray, float]:
+        """
+        Restores start generation, population, best chromosome, and best fitness
+        from a loaded checkpoint dictionary.
+        """
+        start_gen = int(checkpoint.get("last_completed_generation", -1)) + 1
+
+        raw_best = checkpoint.get("best_chromosome", checkpoint.get("chromosome"))
+        if raw_best is not None and len(raw_best) == self.num_genes:
+            best_chrom = np.clip(np.asarray(raw_best, dtype=float), self.lower, self.upper)
+        else:
+            best_chrom = self.init_population()[0]
+
+        best_fit = float(checkpoint.get("best_fitness", checkpoint.get("fitness", -float("inf"))))
+
+        raw_pop = checkpoint.get("population")
+        if raw_pop is not None:
+            restored_pop = np.asarray(raw_pop, dtype=float)
+            if restored_pop.ndim == 2 and restored_pop.shape[1] == self.num_genes:
+                restored_pop = np.clip(restored_pop, self.lower, self.upper)
+                # Adjust population size if changed between runs
+                if restored_pop.shape[0] > self.pop_size:
+                    restored_pop = restored_pop[: self.pop_size]
+                elif restored_pop.shape[0] < self.pop_size:
+                    pad = self.init_population()[: self.pop_size - restored_pop.shape[0]]
+                    restored_pop = np.vstack([restored_pop, pad])
+                return start_gen, restored_pop, best_chrom, best_fit
+
+        # Fallback if checkpoint only stored best chromosome without full population
+        pop = self.init_population()
+        pop[0] = best_chrom.copy()
+        return start_gen, pop, best_chrom, best_fit
 
     def _tournament_select(self, pop: np.ndarray, fitnesses: np.ndarray) -> np.ndarray:
         idx = self.rng.integers(0, len(pop), size=self.tournament_size)
@@ -166,62 +317,130 @@ class ChromosomeGA:
         mutated[mask] += noise[mask]
         return np.clip(mutated, self.lower, self.upper)
 
+    def _score_population(
+        self,
+        pop: np.ndarray,
+        trainer: TrainerEnvironment,
+        scenarios: Sequence[Scenario],
+        trainer_settings: Dict,
+        weights: Tuple[float, float, float],
+        executor: Optional[ProcessPoolExecutor],
+    ) -> np.ndarray:
+        chrom_list = [ind.tolist() for ind in pop]
+        if executor is not None and self.num_workers > 1:
+            scores = list(executor.map(_eval_worker_chromosome, chrom_list))
+            return np.asarray(scores, dtype=float)
+
+        acc_w, death_p, clear_w = weights
+        return np.asarray(
+            [
+                evaluate_chromosome(
+                    ind,
+                    trainer,
+                    scenarios,
+                    accuracy_weight=acc_w,
+                    death_penalty=death_p,
+                    clear_bonus_weight=clear_w,
+                )
+                for ind in pop
+            ],
+            dtype=float,
+        )
+
     def evolve(
         self,
         trainer: TrainerEnvironment,
         scenarios: Sequence[Scenario],
         checkpoint_path: str = "best_dion_chromosome.json",
+        resume_from: Optional[str] = None,
+        trainer_settings: Optional[Dict] = None,
+        weights: Tuple[float, float, float] = (5.0, 8.0, 10.0),
     ) -> Tuple[np.ndarray, float]:
+        start_gen = 0
         pop = self.init_population()
         best_overall_chrom = pop[0].copy()
         best_overall_fit = -float("inf")
 
-        for gen in range(self.generations):
-            gen_start = time.perf_counter()
-            fitnesses = np.array(
-                [evaluate_chromosome(ind, trainer, scenarios) for ind in pop],
-                dtype=float,
-            )
+        if resume_from:
+            ckpt = _load_checkpoint(resume_from)
+            if ckpt is not None:
+                start_gen, pop, best_overall_chrom, best_overall_fit = self._restore_state(ckpt)
+                print(
+                    f"Resumed from '{resume_from}' at generation {start_gen}/{self.generations} "
+                    f"(best fitness so far: {best_overall_fit:.3f})."
+                )
 
-            gen_best_idx = int(np.argmax(fitnesses))
-            gen_best_fit = float(fitnesses[gen_best_idx])
-            if gen_best_fit > best_overall_fit:
-                best_overall_fit = gen_best_fit
-                best_overall_chrom = pop[gen_best_idx].copy()
-
-                with open(checkpoint_path, "w", encoding="utf-8") as f:
-                    json.dump(
-                        {
-                            "generation": gen,
-                            "fitness": best_overall_fit,
-                            "param_names": list(DionController.GA_PARAM_NAMES),
-                            "chromosome": best_overall_chrom.tolist(),
-                        },
-                        f,
-                        indent=2,
-                    )
-
-            elapsed = time.perf_counter() - gen_start
+        if start_gen >= self.generations:
             print(
-                f"Gen {gen + 1:02d}/{self.generations:02d} | "
-                f"Best: {gen_best_fit:6.2f} | "
-                f"Mean: {float(np.mean(fitnesses)):6.2f} | "
-                f"All-Time Best: {best_overall_fit:6.2f} | "
-                f"{elapsed:.1f}s"
+                f"Checkpoint already reached generation {start_gen} (>= target {self.generations}). "
+                "Increase --generations to run more generations."
+            )
+            return best_overall_chrom, best_overall_fit
+
+        effective_settings = trainer_settings or _default_train_settings()
+
+        executor: Optional[ProcessPoolExecutor] = None
+        if self.num_workers > 1:
+            executor = ProcessPoolExecutor(
+                max_workers=self.num_workers,
+                initializer=_init_worker,
+                initargs=(scenarios, effective_settings, weights),
             )
 
-            elite_indices = np.argsort(fitnesses)[::-1][: self.elite_count]
-            next_pop: List[np.ndarray] = [pop[i].copy() for i in elite_indices]
+        try:
+            for gen in range(start_gen, self.generations):
+                gen_start = time.perf_counter()
+                fitnesses = self._score_population(
+                    pop=pop,
+                    trainer=trainer,
+                    scenarios=scenarios,
+                    trainer_settings=effective_settings,
+                    weights=weights,
+                    executor=executor,
+                )
 
-            while len(next_pop) < self.pop_size:
-                p1 = self._tournament_select(pop, fitnesses)
-                p2 = self._tournament_select(pop, fitnesses)
-                c1, c2 = self._crossover(p1, p2)
-                next_pop.append(self._mutate(c1, gen))
-                if len(next_pop) < self.pop_size:
-                    next_pop.append(self._mutate(c2, gen))
+                gen_best_idx = int(np.argmax(fitnesses))
+                gen_best_fit = float(fitnesses[gen_best_idx])
+                if gen_best_fit > best_overall_fit:
+                    best_overall_fit = gen_best_fit
+                    best_overall_chrom = pop[gen_best_idx].copy()
 
-            pop = np.asarray(next_pop, dtype=float)
+                # Produce next generation population first so the checkpoint captures the
+                # ready-to-evaluate population for (gen + 1) if interrupted before next eval.
+                elite_indices = np.argsort(fitnesses)[::-1][: self.elite_count]
+                next_pop: List[np.ndarray] = [pop[i].copy() for i in elite_indices]
+
+                while len(next_pop) < self.pop_size:
+                    p1 = self._tournament_select(pop, fitnesses)
+                    p2 = self._tournament_select(pop, fitnesses)
+                    c1, c2 = self._crossover(p1, p2)
+                    next_pop.append(self._mutate(c1, gen))
+                    if len(next_pop) < self.pop_size:
+                        next_pop.append(self._mutate(c2, gen))
+
+                pop = np.asarray(next_pop, dtype=float)
+
+                # Save checkpoint every generation
+                _save_checkpoint(
+                    checkpoint_path=checkpoint_path,
+                    generation=gen,
+                    gen_best_fitness=gen_best_fit,
+                    best_fitness=best_overall_fit,
+                    best_chromosome=best_overall_chrom,
+                    population=pop,
+                )
+
+                elapsed = time.perf_counter() - gen_start
+                print(
+                    f"Gen {gen + 1:02d}/{self.generations:02d} | "
+                    f"Best: {gen_best_fit:6.2f} | "
+                    f"Mean: {float(np.mean(fitnesses)):6.2f} | "
+                    f"All-Time Best: {best_overall_fit:6.2f} | "
+                    f"{elapsed:.1f}s"
+                )
+        finally:
+            if executor is not None:
+                executor.shutdown(wait=True)
 
         return best_overall_chrom, best_overall_fit
 
@@ -251,39 +470,35 @@ def visualize_best(chromosome: Sequence[float], scenario: Scenario) -> None:
     print("Mean eval time: " + str([team.mean_eval_time for team in score.teams]))
 
 
-def main() -> None:
-    train_settings = {
-        "perf_tracker": True,
-        "graphics_type": None,
-        "graphics_obj": None,
-        "realtime_multiplier": 0,
-        "frequency": 30,
-    }
-    trainer = TrainerEnvironment(settings=train_settings)
-    scenarios = build_training_scenarios()
-
-    ga = ChromosomeGA(
-        bounds=DionController.GA_PARAM_BOUNDS,
-        seed_chromosome=DionController.DEFAULT_CHROMOSOME,
-        pop_size=20,
-        generations=20,
-        crossover_rate=0.8,
-        mutation_rate=0.25,
-        mutation_sigma=0.15,
-        elite_count=2,
-        tournament_size=3,
-        rng_seed=42,
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Train DionController with a Genetic Algorithm.")
+    parser.add_argument(
+        "--checkpoint",
+        default=os.environ.get("DION_CHECKPOINT_PATH", "best_dion_chromosome.json"),
+        help="Path to save per-generation checkpoint JSON.",
     )
+    parser.add_argument(
+        "--resume",
+        default=os.environ.get("DION_RESUME_CHECKPOINT"),
+        help="Optional path to an existing checkpoint JSON to resume from.",
+    )
+    parser.add_argument("--pop-size", type=int, default=20, help="GA population size.")
+    parser.add_argument("--generations", type=int, default=20, help="Target total generations.")
+    parser.add_argument(
+        "--visualize",
+        action="store_true",
+        help="Run a local Tkinter visualization match after evolution finishes.",
+    )
+    return parser.parse_args()
 
-    best_chrom, best_fit = ga.evolve(trainer, scenarios)
-    print("\n=== GA Optimization Complete ===")
-    print(f"Best Fitness: {best_fit:.3f}")
-    for name, val in zip(DionController.GA_PARAM_NAMES, best_chrom):
-        print(f"  {name}: {val:.4f}")
 
-    # Visualize the best chromosome on your test scenario
-    visualize_best(best_chrom, scenarios[0])
+def main() -> None:
+    # Single-thread BLAS inside worker processes prevents CPU contention across workers
+    for env_var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ.setdefault(env_var, "1")
 
+    args = _parse_args()
 
-if __name__ == "__main__":
-    main()
+    train_settings = _default_train_settings()
+    trainer = TrainerEnvironment(settings=train_settings)
+    scenarios = build_training
