@@ -29,11 +29,10 @@ class TestController(KesslerController):
             bool: mine deployment control value. Lays mine if true
         """
 
-        thrust = 50
+        thrust = 100
         turn_rate = -90
         fire = True
-        drop_mine = False
-
+        drop_mine = True
         return thrust, turn_rate, fire, drop_mine
 
     @property
