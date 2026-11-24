@@ -1,77 +1,70 @@
+# -*- coding: utf-8 -*-
 from skfuzzy import control as ctrl
 
 
-def build_aim_fis_rules(theta_delta, bullet_time, target_dist, aim_turn_rate, fire):
+def build_threat_fis_rules(d_var, t_var, threat_out):
     """
-    Builds the rule iterable for the aimbot Mamdani FIS using linguistic labels
-    (NL, NM, NS, NZ, PS, PM, PL) on heading error.
+    Node 1 (Root): Evaluates overall collision threat in [0, 1] from minimum CPA
+    clearance (N, M, F) and time to closest approach (S, M, L).
     """
-    aim_fis_rules = (
-        # large and medium negative heading error -> turn right hard/medium, do not fire
-        ctrl.Rule(theta_delta["NL"] & (bullet_time["S"] | bullet_time["M"]), (aim_turn_rate["NL"], fire["N"])),
-        ctrl.Rule(theta_delta["NM"] & (bullet_time["S"] | bullet_time["M"]), (aim_turn_rate["NM"], fire["N"])),
-        ctrl.Rule(theta_delta["NL"] & bullet_time["L"], (aim_turn_rate["NM"], fire["N"])),
-        ctrl.Rule(theta_delta["NM"] & bullet_time["L"], (aim_turn_rate["NS"], fire["N"])),
-
-        # small negative / near-zero negative heading error -> fine left/right tracking and firing
-        ctrl.Rule(theta_delta["NS"] & bullet_time["S"], (aim_turn_rate["NS"], fire["Y"])),
-        ctrl.Rule(theta_delta["NS"] & (bullet_time["M"] | bullet_time["L"]), (aim_turn_rate["NS"], fire["N"])),
-        ctrl.Rule(theta_delta["NZ"] & bullet_time["S"], (aim_turn_rate["NZ"], fire["Y"])),
-        ctrl.Rule(theta_delta["NZ"] & (bullet_time["M"] | bullet_time["L"]), (aim_turn_rate["NZ"], fire["Y"])),
-
-        # near-zero positive / small positive heading error
-        ctrl.Rule(theta_delta["PS"] & bullet_time["S"], (aim_turn_rate["PS"], fire["Y"])),
-        ctrl.Rule(theta_delta["PS"] & (bullet_time["M"] | bullet_time["L"]), (aim_turn_rate["PS"], fire["N"])),
-
-        # medium and large positive heading error -> turn left medium/hard, do not fire
-        ctrl.Rule(theta_delta["PM"] & (bullet_time["S"] | bullet_time["M"]), (aim_turn_rate["PM"], fire["N"])),
-        ctrl.Rule(theta_delta["PL"] & (bullet_time["S"] | bullet_time["M"]), (aim_turn_rate["PL"], fire["N"])),
-        ctrl.Rule(theta_delta["PM"] & bullet_time["L"], (aim_turn_rate["PS"], fire["N"])),
-        ctrl.Rule(theta_delta["PL"] & bullet_time["L"], (aim_turn_rate["PM"], fire["N"])),
-
-        # fallback when target is out of useful range
-        ctrl.Rule(target_dist["F"], (aim_turn_rate["NZ"], fire["N"])),
+    return (
+        ctrl.Rule(d_var["N"] & t_var["S"], threat_out["H"]),
+        ctrl.Rule(d_var["N"] & t_var["M"], threat_out["H"]),
+        ctrl.Rule(d_var["N"] & t_var["L"], threat_out["M"]),
+        ctrl.Rule(d_var["M"] & t_var["S"], threat_out["H"]),
+        ctrl.Rule(d_var["M"] & t_var["M"], threat_out["M"]),
+        ctrl.Rule(d_var["M"] & t_var["L"], threat_out["L"]),
+        ctrl.Rule(d_var["F"], threat_out["L"]),
     )
-    return aim_fis_rules
 
 
-def build_avoidance_fis_rules(
-    min_d_cpa,
-    min_t_cpa,
-    longitudinal_escape,
-    lateral_escape,
-    evade_turn_rate,
-    evasion_weight,
-    thrust,
-):
+def build_aim_fis_rules(theta_var, btime_var, turn_out, fire_out):
     """
-    Builds the rule iterable for the object-avoidance Mamdani FIS using linguistic
-    labels (NL, NM, NS, NZ, PS, PM, PL) on lateral_escape.
+    Node 2 (Independent Leaf): 5-set heading tracking (NL, NS, Z, PS, PL)
+    and 2-set intercept time firing gate (S, L).
     """
-    avoidance_fis_rules = (
-        # urgent close + soon threats: turn toward lateral escape and raise evasion blend weight
-        ctrl.Rule(min_d_cpa["N"] & min_t_cpa["S"] & lateral_escape["NL"], (evade_turn_rate["NL"], evasion_weight["PL"])),
-        ctrl.Rule(min_d_cpa["N"] & min_t_cpa["S"] & lateral_escape["NM"], (evade_turn_rate["NM"], evasion_weight["PL"])),
-        ctrl.Rule(min_d_cpa["N"] & min_t_cpa["S"] & lateral_escape["NS"], (evade_turn_rate["NS"], evasion_weight["PM"])),
-        ctrl.Rule(min_d_cpa["N"] & min_t_cpa["S"] & lateral_escape["NZ"], (evade_turn_rate["NZ"], evasion_weight["PM"])),
-        ctrl.Rule(min_d_cpa["N"] & min_t_cpa["S"] & lateral_escape["PS"], (evade_turn_rate["PS"], evasion_weight["PM"])),
-        ctrl.Rule(min_d_cpa["N"] & min_t_cpa["S"] & lateral_escape["PM"], (evade_turn_rate["PM"], evasion_weight["PL"])),
-        ctrl.Rule(min_d_cpa["N"] & min_t_cpa["S"] & lateral_escape["PL"], (evade_turn_rate["PL"], evasion_weight["PL"])),
-
-        # moderate clearance or later CPA: lighter turn and moderate blend weight
-        ctrl.Rule((min_d_cpa["M"] | min_t_cpa["M"]) & lateral_escape["NL"], (evade_turn_rate["NM"], evasion_weight["PM"])),
-        ctrl.Rule((min_d_cpa["M"] | min_t_cpa["M"]) & lateral_escape["NM"], (evade_turn_rate["NS"], evasion_weight["PM"])),
-        ctrl.Rule((min_d_cpa["M"] | min_t_cpa["M"]) & (lateral_escape["NS"] | lateral_escape["NZ"] | lateral_escape["PS"]), (evade_turn_rate["NZ"], evasion_weight["PS"])),
-        ctrl.Rule((min_d_cpa["M"] | min_t_cpa["M"]) & lateral_escape["PM"], (evade_turn_rate["PS"], evasion_weight["PM"])),
-        ctrl.Rule((min_d_cpa["M"] | min_t_cpa["M"]) & lateral_escape["PL"], (evade_turn_rate["PM"], evasion_weight["PM"])),
-
-        # safe distance or distant CPA: low evasion weight so aimbot dominates
-        ctrl.Rule(min_d_cpa["F"] & min_t_cpa["L"], (evade_turn_rate["NZ"], evasion_weight["NZ"])),
-
-        # longitudinal thrust control: reverse/brake when threat is ahead, cruise otherwise
-        ctrl.Rule(longitudinal_escape["NL"] | longitudinal_escape["NM"], thrust["NL"]),
-        ctrl.Rule(longitudinal_escape["NS"], thrust["NS"]),
-        ctrl.Rule(longitudinal_escape["NZ"] | longitudinal_escape["PS"], thrust["PS"]),
-        ctrl.Rule(longitudinal_escape["PM"] | longitudinal_escape["PL"], thrust["PL"]),
+    return (
+        ctrl.Rule(theta_var["NL"], (turn_out["NL"], fire_out["N"])),
+        ctrl.Rule(theta_var["NS"], (turn_out["NS"], fire_out["N"])),
+        ctrl.Rule(theta_var["Z"] & btime_var["S"], (turn_out["Z"], fire_out["Y"])),
+        ctrl.Rule(theta_var["Z"] & btime_var["L"], (turn_out["Z"], fire_out["N"])),
+        ctrl.Rule(theta_var["PS"], (turn_out["PS"], fire_out["N"])),
+        ctrl.Rule(theta_var["PL"], (turn_out["PL"], fire_out["N"])),
     )
-    return avoidance_fis_rules
+
+
+def build_evasion_fis_rules(threat_var, lon_var, lat_var, turn_out, thrust_out):
+    """
+    Node 3 (Child of Threat FIS): Steers laterally under M/H threat,
+    but fires emergency thrust only when threat_level is High (H).
+    """
+    return (
+        # Low threat: coast with zero evasive steering or thrust
+        ctrl.Rule(threat_var["L"], (turn_out["Z"], thrust_out["Z"])),
+
+        # Moderate threat: gentle lateral sidestep only, no thrust surge
+        ctrl.Rule(threat_var["M"], thrust_out["Z"]),
+
+        # Medium/High threat: steer along lateral escape
+        ctrl.Rule((threat_var["M"] | threat_var["H"]) & lat_var["N"], turn_out["N"]),
+        ctrl.Rule((threat_var["M"] | threat_var["H"]) & lat_var["Z"], turn_out["Z"]),
+        ctrl.Rule((threat_var["M"] | threat_var["H"]) & lat_var["P"], turn_out["P"]),
+
+        # High threat only: emergency longitudinal thrust
+        ctrl.Rule(threat_var["H"] & lon_var["N"], thrust_out["N"]),
+        ctrl.Rule(threat_var["H"] & lon_var["Z"], thrust_out["Z"]),
+        ctrl.Rule(threat_var["H"] & lon_var["P"], thrust_out["P"]),
+    )
+
+
+def build_mine_fis_rules(threat_var, nearby_var, mine_out):
+    """
+    Node 4 (Child of Threat FIS): Deploys a mine when surrounded by many asteroids
+    or under high collision threat with several asteroids in trigger radius.
+    """
+    return (
+        ctrl.Rule(nearby_var["MANY"], mine_out["Y"]),
+        ctrl.Rule(nearby_var["SOME"] & threat_var["H"], mine_out["Y"]),
+        ctrl.Rule(nearby_var["SOME"] & (threat_var["M"] | threat_var["L"]), mine_out["N"]),
+        ctrl.Rule(nearby_var["FEW"], mine_out["N"]),
+    )

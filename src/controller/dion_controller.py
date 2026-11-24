@@ -58,23 +58,23 @@ class DionController(KesslerController):
     )
 
     DEFAULT_CHROMOSOME = (
-        4.20748181068984,
-        109.56774424477754,
-        2.0987788251048203,
-        6.174915305714075,
-        1.6258486346175798,
-        17.9488672125301,
-        0.2643548612855444,
-        0.435324564280453,
-        1.5546933100215257,
-        32.99267393703101,
-        25.0,
-        3.0,
-        1.6816039630475355,
-        0.28696767853222255,
-        1.3201046373362533,
-        115.67751129392674,
-        160.0,
+        4.0,     # max_lookahead
+        120.0,   # cpa_dist_threshold
+        2.5,     # cpa_time_threshold
+        10.0,    # clearance_damping
+        0.5,     # time_damping
+        12.0,    # threat_target_weight
+        0.26,    # aim_zero_width
+        0.55,    # aim_small_peak
+        1.4,     # aim_large_peak
+        55.0,    # evade_close_d_max
+        110.0,   # evade_mid_d_peak
+        1.2,     # evade_soon_t_max
+        2.4,     # evade_later_t_peak
+        0.12,    # evade_lat_deadband
+        0.85,    # evade_lat_peak
+        80.0,    # mine_safety_radius
+        150.0,   # mine_trigger_radius
     )
 
     GA_PARAM_BOUNDS = (
@@ -239,12 +239,13 @@ class DionController(KesslerController):
         )
 
         # --- 3. Evasion Maneuver FIS (Child of Threat FIS, 3 MFs each) ---
-        deadband = max(self.evade_lat_deadband, 0.01)
-        self._lat_outer = max(self.evade_lat_peak * 2.0, deadband * 3.0)
+        deadband = float(np.clip(self.evade_lat_deadband, 0.02, 0.4))
+        lat_peak = float(np.clip(self.evade_lat_peak, deadband + 0.15, 1.0))
+        self._lat_outer = 1.0
 
         threat_in_ev = ctrl.Antecedent(threat_univ, "threat_level")
-        lon_univ = np.linspace(-2.0, 2.0, 61)
-        lat_univ = np.linspace(-self._lat_outer, self._lat_outer, 61)
+        lon_univ = np.linspace(-1.0, 1.0, 41)
+        lat_univ = np.linspace(-1.0, 1.0, 41)
         thrust_univ = np.linspace(-480.0, 480.0, 61)
 
         lon_var = ctrl.Antecedent(lon_univ, "longitudinal_escape")
@@ -255,13 +256,13 @@ class DionController(KesslerController):
         for label, pts in [("L", [0.0, 0.0, 0.35]), ("M", [0.2, 0.5, 0.8]), ("H", [0.65, 1.0, 1.0])]:
             threat_in_ev[label] = self._safe_trimf(threat_univ, pts)
 
-        lon_var["N"] = self._safe_trimf(lon_univ, [-2.0, -2.0, 0.0])
+        lon_var["N"] = self._safe_trimf(lon_univ, [-1.0, -1.0, 0.0])
         lon_var["Z"] = self._safe_trimf(lon_univ, [-0.15, 0.0, 0.15])
-        lon_var["P"] = self._safe_trimf(lon_univ, [0.0, 2.0, 2.0])
+        lon_var["P"] = self._safe_trimf(lon_univ, [0.0, 1.0, 1.0])
 
-        lat_var["N"] = self._safe_trimf(lat_univ, [-self._lat_outer, -self._lat_outer, 0.0])
+        lat_var["N"] = self._safe_trimf(lat_univ, [-1.0, -lat_peak, 0.0])
         lat_var["Z"] = self._safe_trimf(lat_univ, [-deadband, 0.0, deadband])
-        lat_var["P"] = self._safe_trimf(lat_univ, [0.0, self._lat_outer, self._lat_outer])
+        lat_var["P"] = self._safe_trimf(lat_univ, [0.0, lat_peak, 1.0])
 
         ev_turn_out["N"] = self._safe_trimf(turn_univ, [-180.0, -180.0, 0.0])
         ev_turn_out["Z"] = self._safe_trimf(turn_univ, [-20.0, 0.0, 20.0])
@@ -321,10 +322,8 @@ class DionController(KesslerController):
 
         # 3. Downstream Evasion FIS
         self._evasion_sim.input["threat_level"] = threat_level
-        self._evasion_sim.input["longitudinal_escape"] = float(np.clip(self.longitudinal_escape, -2.0, 2.0))
-        self._evasion_sim.input["lateral_escape"] = float(
-            np.clip(self.lateral_escape, -self._lat_outer, self._lat_outer)
-        )
+        self._evasion_sim.input["longitudinal_escape"] = float(np.clip(self.longitudinal_escape, -1.0, 1.0))
+        self._evasion_sim.input["lateral_escape"] = float(np.clip(self.lateral_escape, -1.0, 1.0))
         self._evasion_sim.compute()
         evade_turn = float(self._evasion_sim.output.get("evade_turn_rate", 0.0))
         thrust_cmd = float(self._evasion_sim.output.get("thrust", 0.0))
@@ -484,8 +483,11 @@ class DionController(KesslerController):
         has_obstacles = bool(game_state.asteroids) or bool(getattr(game_state, "mines", ()))
         self.min_d_cpa = min_d_cpa if has_obstacles else float("inf")
         self.min_t_cpa = min_t_cpa
-        self.longitudinal_escape = float(np.dot(repel_vec, forward_vec))
-        self.lateral_escape = float(np.dot(repel_vec, left_vec))
+
+        repel_norm = float(np.linalg.norm(repel_vec))
+        escape_dir = (repel_vec / repel_norm) if repel_norm > 1e-6 else np.zeros(2)
+        self.longitudinal_escape = float(np.dot(escape_dir, forward_vec))
+        self.lateral_escape = float(np.dot(escape_dir, left_vec))
 
         self.bullet_time, self.theta_delta = self.compute_aim_intercept(ship_state, game_state)
 

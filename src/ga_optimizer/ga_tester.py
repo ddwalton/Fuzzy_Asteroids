@@ -44,32 +44,79 @@ def _default_train_settings() -> Dict:
 
 def build_training_scenarios() -> List[Scenario]:
     """
-    Defines the Kessler Game scenarios used to evaluate each GA chromosome.
+    Creates a diverse set of training scenarios with explicit mine counts
+    so the 4-node FIS tree (including Mine Deployment FIS) is evaluated across regimes.
     """
     return [
         Scenario(
-            name="Test Scenario",
+            name="GA_Sparse_Drift",
             num_asteroids=10,
             ship_states=[
-                {"position": (400, 400), "angle": 90, "lives": 3, "team": 1, "mines_remaining": 3},
+                {"position": (500.0, 400.0), "angle": 90.0, "lives": 3, "team": 1, "mines_remaining": 3}
             ],
             map_size=(1000, 800),
-            time_limit=60,
+            time_limit=30.0,
             ammo_limit_multiplier=0,
             stop_if_no_ammo=False,
         ),
         Scenario(
-            name="Dense Training Scenario",
-            num_asteroids=22,
+            name="GA_Dense_Cluster",
+            num_asteroids=25,
             ship_states=[
-                {"position": (500, 400), "angle": 90, "lives": 3, "team": 1, "mines_remaining": 3},
+                {"position": (500.0, 400.0), "angle": 0.0, "lives": 3, "team": 1, "mines_remaining": 3}
             ],
             map_size=(1000, 800),
-            time_limit=45,
+            time_limit=30.0,
+            ammo_limit_multiplier=0,
+            stop_if_no_ammo=False,
+        ),
+        Scenario(
+            name="GA_High_Tempo_Sprint",
+            num_asteroids=18,
+            ship_states=[
+                {"position": (250.0, 200.0), "angle": 45.0, "lives": 3, "team": 1, "mines_remaining": 3}
+            ],
+            map_size=(1000, 800),
+            time_limit=20.0,
             ammo_limit_multiplier=0,
             stop_if_no_ammo=False,
         ),
     ]
+
+
+def _extract_metrics(team_score, scenario: Scenario) -> Dict[str, float]:
+    """
+    Safely pulls performance metrics from a Kessler Game team score object across versions.
+    """
+    asteroids_hit = float(
+        getattr(team_score, "asteroids_hit", getattr(team_score, "asteroids_destroyed", 0.0))
+    )
+    bullets_hit = float(getattr(team_score, "bullets_hit", 0.0))
+    bullets_fired = float(
+        getattr(team_score, "bullets_fired", getattr(team_score, "shots_fired", 0.0))
+    )
+    mines_dropped = float(
+        getattr(team_score, "mines_dropped", getattr(team_score, "mines_fired", 0.0))
+    )
+    deaths = float(getattr(team_score, "deaths", 0.0))
+    sim_time = float(getattr(team_score, "sim_time", scenario.time_limit))
+
+    accuracy = float(
+        getattr(team_score, "accuracy", bullets_hit / bullets_fired if bullets_fired > 0.0 else 0.0)
+    )
+    time_remaining_ratio = max(
+        0.0, (scenario.time_limit - sim_time) / max(float(scenario.time_limit), 1e-6)
+    )
+
+    return {
+        "asteroids_hit": asteroids_hit,
+        "bullets_fired": bullets_fired,
+        "bullets_hit": bullets_hit,
+        "mines_dropped": mines_dropped,
+        "accuracy": accuracy,
+        "deaths": deaths,
+        "time_remaining_ratio": time_remaining_ratio,
+    }
 
 
 def _extract_team_metrics(team, scenario: Scenario) -> Dict[str, float]:
@@ -501,4 +548,32 @@ def main() -> None:
 
     train_settings = _default_train_settings()
     trainer = TrainerEnvironment(settings=train_settings)
-    scenarios = build_training
+    scenarios = build_training_scenarios()
+
+    ga = ChromosomeGA(
+        bounds=DionController.GA_PARAM_BOUNDS,
+        seed_chromosome=DionController.DEFAULT_CHROMOSOME,
+        pop_size=args.pop_size,
+        generations=args.generations,
+        rng_seed=42,
+    )
+
+    best_chrom, best_fit = ga.evolve(
+        trainer=trainer,
+        scenarios=scenarios,
+        checkpoint_path=args.checkpoint,
+        resume_from=args.resume,
+        trainer_settings=train_settings,
+    )
+
+    print("\n=== GA Optimization Complete ===")
+    print(f"Best Fitness: {best_fit:.3f}")
+    for name, val in zip(DionController.GA_PARAM_NAMES, best_chrom):
+        print(f"  {name}: {val:.4f}")
+
+    if args.visualize:
+        visualize_best(best_chrom, scenarios[0])
+
+
+if __name__ == "__main__":
+    main()

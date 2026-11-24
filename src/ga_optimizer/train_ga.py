@@ -127,8 +127,8 @@ def evaluate_chromosome(
         if verbose:
             print(
                 f"  [{scenario.name}] hits={metrics['asteroids_hit']:.0f}, "
-                f"shots={metrics['bullets_fired']:.0f}, acc={metrics['accuracy']:.2f}, "
-                f"deaths={metrics['deaths']:.0f}, fit={scenario_fitness:.2f}"
+                f"acc={metrics['accuracy']:.2f}, deaths={metrics['deaths']:.0f}, "
+                f"fit={scenario_fitness:.2f}"
             )
 
     return float(total_fitness / max(len(scenarios), 1))
@@ -162,6 +162,10 @@ def _save_checkpoint(
 
 
 def _load_checkpoint(resume_path: str) -> Optional[Dict[str, Any]]:
+    """
+    Loads an existing checkpoint JSON if present, migrating older checkpoints
+    by name if new parameters (such as mine_trigger_radius) were added.
+    """
     ckpt_file = Path(resume_path)
     if not ckpt_file.exists():
         print(f"Checkpoint not found at '{resume_path}' — starting fresh.")
@@ -170,9 +174,27 @@ def _load_checkpoint(resume_path: str) -> Optional[Dict[str, Any]]:
     with open(ckpt_file, "r", encoding="utf-8") as f:
         data = json.load(f)
 
+    target_names = list(DionController.GA_PARAM_NAMES)
+    default_map = dict(zip(target_names, DionController.DEFAULT_CHROMOSOME))
     saved_names = data.get("param_names")
-    if saved_names is not None and list(saved_names) != list(DionController.GA_PARAM_NAMES):
-        raise ValueError("Checkpoint parameter names do not match DionController.GA_PARAM_NAMES.")
+
+    if saved_names is not None and list(saved_names) != target_names:
+        saved_names = list(saved_names)
+
+        def _migrate_vec(vec: Sequence[float]) -> List[float]:
+            gene_map = dict(zip(saved_names, vec))
+            return [float(gene_map.get(name, default_map[name])) for name in target_names]
+
+        for key in ("chromosome", "best_chromosome"):
+            if data.get(key) is not None:
+                data[key] = _migrate_vec(data[key])
+        if data.get("population") is not None:
+            data["population"] = [_migrate_vec(ind) for ind in data["population"]]
+
+        data["param_names"] = target_names
+        print(
+            f"Migrated checkpoint '{resume_path}' from {len(saved_names)} to {len(target_names)} parameters."
+        )
 
     return data
 
