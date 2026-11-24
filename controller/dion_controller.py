@@ -17,6 +17,7 @@ class DionController(KesslerController):
         "cpa_time_threshold",
         "clearance_damping",
         "time_damping",
+        "threat_target_weight",
     )
 
     DEFAULT_CHROMOSOME = (
@@ -25,6 +26,7 @@ class DionController(KesslerController):
         2.5,
         15.0,
         0.2,
+        5.0,
     )
 
     GA_PARAM_BOUNDS = (
@@ -33,6 +35,7 @@ class DionController(KesslerController):
         (0.5, 6.0),
         (1.0, 50.0),
         (0.05, 2.0),
+        (0.0, 25.0),
     )
 
     def __init__(self, chromosome: Optional[Sequence[float]] = None):
@@ -45,12 +48,14 @@ class DionController(KesslerController):
         self.cpa_time_threshold = self.ga_params["cpa_time_threshold"]
         self.clearance_damping = self.ga_params["clearance_damping"]
         self.time_damping = self.ga_params["time_damping"]
+        self.threat_target_weight = self.ga_params["threat_target_weight"]
 
         # shared per-step ship and target state
         self.ship_pos = np.zeros(2)
         self.ship_vel = np.zeros(2)
         self.heading_rad = 0.0
         self.closest_asteroid = None
+        self.target_r0 = np.zeros(2)
 
         # ==== variables for aimbot FIS ====
         # inputs:
@@ -114,7 +119,7 @@ class DionController(KesslerController):
 
         ship_pos_x, ship_pos_y = self.ship_pos
 
-        # reuse nearest asteroid from avoidance pass if available
+        # reuse selected target and distance from avoidance pass if available
         closest_asteroid = self.closest_asteroid
         min_dist = self.target_dist
         if closest_asteroid is None:
@@ -129,8 +134,7 @@ class DionController(KesslerController):
             self.target_dist = min_dist
 
         # solve law of cosines quadratic for bullet intercept time
-        asteroid_ship_x = ship_pos_x - closest_asteroid.position[0]
-        asteroid_ship_y = ship_pos_y - closest_asteroid.position[1]
+        asteroid_ship_x, asteroid_ship_y = -self.target_r0
 
         asteroid_ship_theta = math.atan2(asteroid_ship_y, asteroid_ship_x)
         asteroid_direction = math.atan2(closest_asteroid.velocity[1], closest_asteroid.velocity[0])
@@ -214,20 +218,32 @@ class DionController(KesslerController):
         min_d_cpa = float("inf")
         min_t_cpa = self.max_lookahead
 
-        closest_asteroid = None
-        min_target_dist = float("inf")
+        best_target = None
+        best_target_dist = float("inf")
+        best_target_r0 = np.zeros(2)
+        best_target_score = -float("inf")
         ship_pos_x, ship_pos_y = self.ship_pos
 
         for ast in game_state.asteroids:
             curr_dist = math.hypot(ship_pos_x - ast.position[0], ship_pos_y - ast.position[1])
-            if curr_dist < min_target_dist:
-                min_target_dist = curr_dist
-                closest_asteroid = ast
 
             t_cpa, d_cpa, r0, closest_offset = self.compute_cpa(ship_state, ast, game_state.map_size)
             if d_cpa < min_d_cpa:
                 min_d_cpa = d_cpa
                 min_t_cpa = t_cpa
+
+            # prioritize nearby asteroids while boosting incoming CPA threats
+            threat_bonus = (
+                self.threat_target_weight / (t_cpa + self.time_damping)
+                if d_cpa < self.cpa_dist_threshold and t_cpa < self.cpa_time_threshold
+                else 0.0
+            )
+            target_score = (1.0 / (curr_dist + 1.0)) + threat_bonus
+            if target_score > best_target_score:
+                best_target_score = target_score
+                best_target = ast
+                best_target_dist = curr_dist
+                best_target_r0 = r0
 
             if d_cpa < self.cpa_dist_threshold and t_cpa < self.cpa_time_threshold:
                 # Push away from where the asteroid will be at CPA (or its current direction if dead-on)
@@ -236,8 +252,9 @@ class DionController(KesslerController):
                 threat_urgency = 1.0 / ((max(d_cpa, 0.0) + self.clearance_damping) * (t_cpa + self.time_damping))
                 repel_vec += push_dir * threat_urgency
 
-        self.closest_asteroid = closest_asteroid
-        self.target_dist = min_target_dist if closest_asteroid is not None else 0.0
+        self.closest_asteroid = best_target
+        self.target_dist = best_target_dist if best_target is not None else 0.0
+        self.target_r0 = best_target_r0
 
         return min_d_cpa, min_t_cpa, repel_vec, forward_vec, left_vec
 
@@ -265,6 +282,14 @@ class DionController(KesslerController):
         self.lateral_escape = np.dot(repel_vec, left_vec)          # + means turn/strafe left; - means right
 
         self.bullet_time, self.theta_delta = self.compute_aim_intercept(ship_state, game_state)
+
+        # clamp evasion blend weight to [0, 1] and fuse aim and evasion turn rates
+        evasion_blend = float(np.clip(self.evasion_weight, 0.0, 1.0))
+        blended_turn_rate = (
+            (1.0 - evasion_blend) * self.aim_turn_rate
+            + evasion_blend * self.evade_turn_rate
+        )
+        self.turn_rate = float(np.clip(blended_turn_rate, *ship_state.turn_rate_range))
 
         return self.thrust, self.turn_rate, self.fire, self.drop_mine
 
