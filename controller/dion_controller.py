@@ -11,8 +11,19 @@ import math
 import numpy as np
 import skfuzzy as fuzz
 from skfuzzy import control as ctrl
+from pathlib import Path
+import sys
 
-from fis_rules import build_aim_fis_rules, build_avoidance_fis_rules
+_ROOT_DIR = Path(__file__).resolve().parent.parent
+_CTRL_DIR = Path(__file__).resolve().parent
+for _p in (str(_ROOT_DIR), str(_CTRL_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+try:
+    from controller.fis_rules import build_aim_fis_rules, build_avoidance_fis_rules
+except ImportError:
+    from fis_rules import build_aim_fis_rules, build_avoidance_fis_rules
 
 
 class DionController(KesslerController):
@@ -158,7 +169,15 @@ class DionController(KesslerController):
             velocity=(0.0, 0.0),
             radius=base_radius + self.mine_safety_radius,
         )
-
+    
+    def _safe_trimf(self, universe: np.ndarray, abc: Sequence[float]):
+        """
+        Builds a skfuzzy triangular membership function with monotonically
+        non-decreasing vertices (a <= b <= c) to survive GA mutations.
+        """
+        a, b, c = sorted(float(v) for v in abc)
+        return fuzz.trimf(universe, [a, b, c])
+    
     def _init_aim_fis(self):
         """
         Initializes the aimbot Mamdani FIS universes, linguistic membership functions,
@@ -182,32 +201,32 @@ class DionController(KesslerController):
         fire_out = ctrl.Consequent(fire_univ, "fire")
 
         # linguistic labels NL, NM, NS, NZ, PS, PM, PL on heading error
-        theta_var["NL"] = fuzz.trimf(theta_univ, [-outer, -l_peak, -s_peak])
-        theta_var["NM"] = fuzz.trimf(theta_univ, [-l_peak, -s_peak, -z_half * 0.5])
-        theta_var["NS"] = fuzz.trimf(theta_univ, [-s_peak, -z_half * 0.5, 0.0])
-        theta_var["NZ"] = fuzz.trimf(theta_univ, [-z_half, 0.0, z_half])
-        theta_var["PS"] = fuzz.trimf(theta_univ, [0.0, z_half * 0.5, s_peak])
-        theta_var["PM"] = fuzz.trimf(theta_univ, [z_half * 0.5, s_peak, l_peak])
-        theta_var["PL"] = fuzz.trimf(theta_univ, [s_peak, l_peak, outer])
+        theta_var["NL"] = self._safe_trimf(theta_univ, [-outer, -l_peak, -s_peak])
+        theta_var["NM"] = self._safe_trimf(theta_univ, [-l_peak, -s_peak, -z_half * 0.5])
+        theta_var["NS"] = self._safe_trimf(theta_univ, [-s_peak, -z_half * 0.5, 0.0])
+        theta_var["NZ"] = self._safe_trimf(theta_univ, [-z_half, 0.0, z_half])
+        theta_var["PS"] = self._safe_trimf(theta_univ, [0.0, z_half * 0.5, s_peak])
+        theta_var["PM"] = self._safe_trimf(theta_univ, [z_half * 0.5, s_peak, l_peak])
+        theta_var["PL"] = self._safe_trimf(theta_univ, [s_peak, l_peak, outer])
 
-        btime_var["S"] = fuzz.trimf(btime_univ, [0.0, 0.0, 0.8])
-        btime_var["M"] = fuzz.trimf(btime_univ, [0.4, 1.2, 2.2])
-        btime_var["L"] = fuzz.trimf(btime_univ, [1.5, 4.0, 4.0])
+        btime_var["S"] = self._safe_trimf(btime_univ, [0.0, 0.0, 0.8])
+        btime_var["M"] = self._safe_trimf(btime_univ, [0.4, 1.2, 2.2])
+        btime_var["L"] = self._safe_trimf(btime_univ, [1.5, 4.0, 4.0])
 
-        tdist_var["N"] = fuzz.trimf(tdist_univ, [0.0, 0.0, 350.0])
-        tdist_var["M"] = fuzz.trimf(tdist_univ, [200.0, 500.0, 800.0])
-        tdist_var["F"] = fuzz.trimf(tdist_univ, [650.0, 1000.0, 1000.0])
+        tdist_var["N"] = self._safe_trimf(tdist_univ, [0.0, 0.0, 350.0])
+        tdist_var["M"] = self._safe_trimf(tdist_univ, [200.0, 500.0, 800.0])
+        tdist_var["F"] = self._safe_trimf(tdist_univ, [650.0, 1000.0, 1000.0])
 
-        turn_out["NL"] = fuzz.trimf(turn_univ, [-180.0, -180.0, -110.0])
-        turn_out["NM"] = fuzz.trimf(turn_univ, [-150.0, -90.0, -35.0])
-        turn_out["NS"] = fuzz.trimf(turn_univ, [-60.0, -25.0, 0.0])
-        turn_out["NZ"] = fuzz.trimf(turn_univ, [-15.0, 0.0, 15.0])
-        turn_out["PS"] = fuzz.trimf(turn_univ, [0.0, 25.0, 60.0])
-        turn_out["PM"] = fuzz.trimf(turn_univ, [35.0, 90.0, 150.0])
-        turn_out["PL"] = fuzz.trimf(turn_univ, [110.0, 180.0, 180.0])
+        turn_out["NL"] = self._safe_trimf(turn_univ, [-180.0, -180.0, -110.0])
+        turn_out["NM"] = self._safe_trimf(turn_univ, [-150.0, -90.0, -35.0])
+        turn_out["NS"] = self._safe_trimf(turn_univ, [-60.0, -25.0, 0.0])
+        turn_out["NZ"] = self._safe_trimf(turn_univ, [-15.0, 0.0, 15.0])
+        turn_out["PS"] = self._safe_trimf(turn_univ, [0.0, 25.0, 60.0])
+        turn_out["PM"] = self._safe_trimf(turn_univ, [35.0, 90.0, 150.0])
+        turn_out["PL"] = self._safe_trimf(turn_univ, [110.0, 180.0, 180.0])
 
-        fire_out["N"] = fuzz.trimf(fire_univ, [0.0, 0.0, 0.5])
-        fire_out["Y"] = fuzz.trimf(fire_univ, [0.5, 1.0, 1.0])
+        fire_out["N"] = self._safe_trimf(fire_univ, [0.0, 0.0, 0.5])
+        fire_out["Y"] = self._safe_trimf(fire_univ, [0.5, 1.0, 1.0])
 
         self.aim_fis_rules = build_aim_fis_rules(
             theta_var, btime_var, tdist_var, turn_out, fire_out
@@ -229,7 +248,7 @@ class DionController(KesslerController):
         t_max = max(later_peak * 1.6, self.max_lookahead)
 
         deadband = max(self.evade_lat_deadband, 0.01)
-        lat_peak = max(self.evade_lat_peak, deadband + 0.1)
+        lat_peak = max(self.evade_lat_peak, deadband * 1.5 + 0.05)
         lat_outer = max(lat_peak * 2.0, lat_peak + 0.5)
 
         d_univ = np.linspace(-close_max, d_max, 121)
@@ -249,50 +268,50 @@ class DionController(KesslerController):
         weight_out = ctrl.Consequent(weight_univ, "evasion_weight")
         thrust_out = ctrl.Consequent(thrust_univ, "thrust")
 
-        d_var["N"] = fuzz.trimf(d_univ, [-close_max, 0.0, close_max])
-        d_var["M"] = fuzz.trimf(d_univ, [close_max * 0.5, mid_peak, far_peak])
-        d_var["F"] = fuzz.trimf(d_univ, [mid_peak, far_peak, d_max])
+        d_var["N"] = self._safe_trimf(d_univ, [-close_max, 0.0, close_max])
+        d_var["M"] = self._safe_trimf(d_univ, [close_max * 0.5, mid_peak, far_peak])
+        d_var["F"] = self._safe_trimf(d_univ, [mid_peak, far_peak, d_max])
 
-        t_var["S"] = fuzz.trimf(t_univ, [0.0, soon_max * 0.25, soon_max])
-        t_var["M"] = fuzz.trimf(t_univ, [soon_max * 0.6, later_peak, t_max])
-        t_var["L"] = fuzz.trimf(t_univ, [later_peak, t_max, t_max])
+        t_var["S"] = self._safe_trimf(t_univ, [0.0, soon_max * 0.25, soon_max])
+        t_var["M"] = self._safe_trimf(t_univ, [soon_max * 0.6, later_peak, t_max])
+        t_var["L"] = self._safe_trimf(t_univ, [later_peak, t_max, t_max])
 
         # linguistic labels NL, NM, NS, NZ, PS, PM, PL on longitudinal_escape and lateral_escape
-        lon_var["NL"] = fuzz.trimf(lon_univ, [-2.0, -1.2, -0.5])
-        lon_var["NM"] = fuzz.trimf(lon_univ, [-0.8, -0.35, -0.1])
-        lon_var["NS"] = fuzz.trimf(lon_univ, [-0.25, -0.08, 0.0])
-        lon_var["NZ"] = fuzz.trimf(lon_univ, [-0.05, 0.0, 0.05])
-        lon_var["PS"] = fuzz.trimf(lon_univ, [0.0, 0.15, 0.4])
-        lon_var["PM"] = fuzz.trimf(lon_univ, [0.25, 0.6, 1.1])
-        lon_var["PL"] = fuzz.trimf(lon_univ, [0.8, 1.4, 2.0])
+        lon_var["NL"] = self._safe_trimf(lon_univ, [-2.0, -1.2, -0.5])
+        lon_var["NM"] = self._safe_trimf(lon_univ, [-0.8, -0.35, -0.1])
+        lon_var["NS"] = self._safe_trimf(lon_univ, [-0.25, -0.08, 0.0])
+        lon_var["NZ"] = self._safe_trimf(lon_univ, [-0.05, 0.0, 0.05])
+        lon_var["PS"] = self._safe_trimf(lon_univ, [0.0, 0.15, 0.4])
+        lon_var["PM"] = self._safe_trimf(lon_univ, [0.25, 0.6, 1.1])
+        lon_var["PL"] = self._safe_trimf(lon_univ, [0.8, 1.4, 2.0])
 
-        lat_var["NL"] = fuzz.trimf(lat_univ, [-lat_outer, -lat_peak, -deadband * 1.5])
-        lat_var["NM"] = fuzz.trimf(lat_univ, [-lat_peak, -deadband * 1.2, -deadband * 0.5])
-        lat_var["NS"] = fuzz.trimf(lat_univ, [-deadband * 1.2, -deadband * 0.5, 0.0])
-        lat_var["NZ"] = fuzz.trimf(lat_univ, [-deadband, 0.0, deadband])
-        lat_var["PS"] = fuzz.trimf(lat_univ, [0.0, deadband * 0.5, deadband * 1.2])
-        lat_var["PM"] = fuzz.trimf(lat_univ, [deadband * 0.5, deadband * 1.2, lat_peak])
-        lat_var["PL"] = fuzz.trimf(lat_univ, [deadband * 1.5, lat_peak, lat_outer])
+        lat_var["NL"] = self._safe_trimf(lat_univ, [-lat_outer, -lat_peak, -deadband * 1.5])
+        lat_var["NM"] = self._safe_trimf(lat_univ, [-lat_peak, -deadband * 1.2, -deadband * 0.5])
+        lat_var["NS"] = self._safe_trimf(lat_univ, [-deadband * 1.2, -deadband * 0.5, 0.0])
+        lat_var["NZ"] = self._safe_trimf(lat_univ, [-deadband, 0.0, deadband])
+        lat_var["PS"] = self._safe_trimf(lat_univ, [0.0, deadband * 0.5, deadband * 1.2])
+        lat_var["PM"] = self._safe_trimf(lat_univ, [deadband * 0.5, deadband * 1.2, lat_peak])
+        lat_var["PL"] = self._safe_trimf(lat_univ, [deadband * 1.5, lat_peak, lat_outer])
 
-        evade_turn_out["NL"] = fuzz.trimf(turn_univ, [-180.0, -180.0, -110.0])
-        evade_turn_out["NM"] = fuzz.trimf(turn_univ, [-150.0, -90.0, -35.0])
-        evade_turn_out["NS"] = fuzz.trimf(turn_univ, [-60.0, -25.0, 0.0])
-        evade_turn_out["NZ"] = fuzz.trimf(turn_univ, [-15.0, 0.0, 15.0])
-        evade_turn_out["PS"] = fuzz.trimf(turn_univ, [0.0, 25.0, 60.0])
-        evade_turn_out["PM"] = fuzz.trimf(turn_univ, [35.0, 90.0, 150.0])
-        evade_turn_out["PL"] = fuzz.trimf(turn_univ, [110.0, 180.0, 180.0])
+        evade_turn_out["NL"] = self._safe_trimf(turn_univ, [-180.0, -180.0, -110.0])
+        evade_turn_out["NM"] = self._safe_trimf(turn_univ, [-150.0, -90.0, -35.0])
+        evade_turn_out["NS"] = self._safe_trimf(turn_univ, [-60.0, -25.0, 0.0])
+        evade_turn_out["NZ"] = self._safe_trimf(turn_univ, [-15.0, 0.0, 15.0])
+        evade_turn_out["PS"] = self._safe_trimf(turn_univ, [0.0, 25.0, 60.0])
+        evade_turn_out["PM"] = self._safe_trimf(turn_univ, [35.0, 90.0, 150.0])
+        evade_turn_out["PL"] = self._safe_trimf(turn_univ, [110.0, 180.0, 180.0])
 
-        weight_out["NZ"] = fuzz.trimf(weight_univ, [0.0, 0.0, 0.15])
-        weight_out["PS"] = fuzz.trimf(weight_univ, [0.1, 0.3, 0.55])
-        weight_out["PM"] = fuzz.trimf(weight_univ, [0.45, 0.7, 0.9])
-        weight_out["PL"] = fuzz.trimf(weight_univ, [0.8, 1.0, 1.0])
+        weight_out["NZ"] = self._safe_trimf(weight_univ, [0.0, 0.0, 0.15])
+        weight_out["PS"] = self._safe_trimf(weight_univ, [0.1, 0.3, 0.55])
+        weight_out["PM"] = self._safe_trimf(weight_univ, [0.45, 0.7, 0.9])
+        weight_out["PL"] = self._safe_trimf(weight_univ, [0.8, 1.0, 1.0])
 
-        thrust_out["NL"] = fuzz.trimf(thrust_univ, [-480.0, -480.0, -240.0])
-        thrust_out["NS"] = fuzz.trimf(thrust_univ, [-320.0, -120.0, 0.0])
-        thrust_out["NZ"] = fuzz.trimf(thrust_univ, [-50.0, 0.0, 50.0])
-        thrust_out["PS"] = fuzz.trimf(thrust_univ, [0.0, 120.0, 240.0])
-        thrust_out["PM"] = fuzz.trimf(thrust_univ, [160.0, 280.0, 400.0])
-        thrust_out["PL"] = fuzz.trimf(thrust_univ, [320.0, 480.0, 480.0])
+        thrust_out["NL"] = self._safe_trimf(thrust_univ, [-480.0, -480.0, -240.0])
+        thrust_out["NS"] = self._safe_trimf(thrust_univ, [-320.0, -120.0, 0.0])
+        thrust_out["NZ"] = self._safe_trimf(thrust_univ, [-50.0, 0.0, 50.0])
+        thrust_out["PS"] = self._safe_trimf(thrust_univ, [0.0, 120.0, 240.0])
+        thrust_out["PM"] = self._safe_trimf(thrust_univ, [160.0, 280.0, 400.0])
+        thrust_out["PL"] = self._safe_trimf(thrust_univ, [320.0, 480.0, 480.0])
 
         self.avoidance_fis_rules = build_avoidance_fis_rules(
             d_var, t_var, lon_var, lat_var, evade_turn_out, weight_out, thrust_out
