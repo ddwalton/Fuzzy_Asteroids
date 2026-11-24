@@ -4,6 +4,7 @@
 # this source code package.
 
 from kesslergame import KesslerController
+from types import SimpleNamespace
 from typing import Dict, Optional, Sequence, Tuple
 
 import math
@@ -31,6 +32,7 @@ class DionController(KesslerController):
         "evade_later_t_peak",
         "evade_lat_deadband",
         "evade_lat_peak",
+        "mine_safety_radius",
     )
 
     DEFAULT_CHROMOSOME = (
@@ -49,6 +51,7 @@ class DionController(KesslerController):
         1.6,
         0.15,
         0.8,
+        45.0,
     )
 
     GA_PARAM_BOUNDS = (
@@ -67,6 +70,7 @@ class DionController(KesslerController):
         (0.6, 5.0),
         (0.02, 0.6),
         (0.2, 2.5),
+        (10.0, 150.0),
     )
 
     def __init__(self, chromosome: Optional[Sequence[float]] = None):
@@ -89,6 +93,7 @@ class DionController(KesslerController):
         self.evade_later_t_peak = self.ga_params["evade_later_t_peak"]
         self.evade_lat_deadband = self.ga_params["evade_lat_deadband"]
         self.evade_lat_peak = self.ga_params["evade_lat_peak"]
+        self.mine_safety_radius = self.ga_params["mine_safety_radius"]
 
         # shared per-step ship and target state
         self.ship_pos = np.zeros(2)
@@ -142,6 +147,17 @@ class DionController(KesslerController):
             name: float(val)
             for name, val in zip(self.GA_PARAM_NAMES, genes)
         }
+
+    def _mine_to_obstacle(self, mine):
+        """
+        Wraps a deployed mine as a stationary obstacle with a safety margin for CPA evaluation.
+        """
+        base_radius = getattr(mine, "radius", 12.0)
+        return SimpleNamespace(
+            position=mine.position,
+            velocity=(0.0, 0.0),
+            radius=base_radius + self.mine_safety_radius,
+        )
 
     def _init_aim_fis(self):
         """
@@ -456,7 +472,7 @@ class DionController(KesslerController):
     ) -> Tuple[float, float, np.ndarray, np.ndarray, np.ndarray]:
         """
         Computes ship-frame basis vectors, minimum CPA metrics, and the aggregate
-        threat repulsion vector across all active asteroids.
+        threat repulsion vector across all active asteroids and deployed mines.
         """
         self.ship_pos = np.array(ship_state.position)
         self.ship_vel = np.array(ship_state.velocity)
@@ -502,6 +518,20 @@ class DionController(KesslerController):
                 threat_urgency = 1.0 / ((max(d_cpa, 0.0) + self.clearance_damping) * (t_cpa + self.time_damping))
                 repel_vec += push_dir * threat_urgency
 
+        # treat active deployed mines as stationary obstacles in the CPA solver
+        for mine in getattr(game_state, "mines", ()):
+            mine_obs = self._mine_to_obstacle(mine)
+            t_cpa, d_cpa, r0, closest_offset = self.compute_cpa(ship_state, mine_obs, game_state.map_size)
+            if d_cpa < min_d_cpa:
+                min_d_cpa = d_cpa
+                min_t_cpa = t_cpa
+
+            if d_cpa < self.cpa_dist_threshold and t_cpa < self.cpa_time_threshold:
+                push_dir = -closest_offset if np.linalg.norm(closest_offset) > 1e-3 else -r0
+                push_dir /= (np.linalg.norm(push_dir) + 1e-6)
+                threat_urgency = 1.0 / ((max(d_cpa, 0.0) + self.clearance_damping) * (t_cpa + self.time_damping))
+                repel_vec += push_dir * threat_urgency
+
         self.closest_asteroid = best_target
         self.target_dist = best_target_dist if best_target is not None else 0.0
         self.target_r0 = best_target_r0
@@ -526,7 +556,8 @@ class DionController(KesslerController):
             ship_state, game_state
         )
 
-        self.min_d_cpa = min_d_cpa if game_state.asteroids else float("inf")
+        has_obstacles = bool(game_state.asteroids) or bool(getattr(game_state, "mines", ()))
+        self.min_d_cpa = min_d_cpa if has_obstacles else float("inf")
         self.min_t_cpa = min_t_cpa
         self.longitudinal_escape = np.dot(repel_vec, forward_vec)  # + means thrust forward; - means reverse thrust
         self.lateral_escape = np.dot(repel_vec, left_vec)          # + means turn/strafe left; - means right
@@ -550,6 +581,9 @@ class DionController(KesslerController):
         self.turn_rate = float(np.clip(blended_turn_rate, *ship_state.turn_rate_range))
         self.thrust = float(np.clip(self.thrust, *ship_state.thrust_range))
         self.fire = bool(self.fire and ship_state.can_fire)
+
+        # deploy mine whenever cooldown is ready and mines remain
+        self.drop_mine = bool(ship_state.mine_cooldown <= 0.0 and ship_state.mines_remaining > 0)
 
         return self.thrust, self.turn_rate, self.fire, self.drop_mine
 
