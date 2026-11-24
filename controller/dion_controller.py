@@ -8,6 +8,10 @@ from typing import Dict, Optional, Sequence, Tuple
 
 import math
 import numpy as np
+import skfuzzy as fuzz
+from skfuzzy import control as ctrl
+
+from fis_rules import build_aim_fis_rules, build_avoidance_fis_rules
 
 
 class DionController(KesslerController):
@@ -120,6 +124,10 @@ class DionController(KesslerController):
         self.turn_rate = -90
         self.drop_mine = False
 
+        # build Mamdani control simulations from GA-parameterized membership sets
+        self._init_aim_fis()
+        self._init_avoidance_fis()
+
     def _unpack_chromosome(self, chromosome: Optional[Sequence[float]]) -> Dict[str, float]:
         """
         Maps a flat GA chromosome sequence into named controller parameters,
@@ -135,31 +143,151 @@ class DionController(KesslerController):
             for name, val in zip(self.GA_PARAM_NAMES, genes)
         }
 
-    def _tri_membership(self, x: float, left: float, center: float, right: float) -> float:
+    def _init_aim_fis(self):
         """
-        Evaluates a triangular fuzzy membership degree in [0.0, 1.0] for scalar input x.
+        Initializes the aimbot Mamdani FIS universes, linguistic membership functions,
+        rule tuple (aim_fis_rules), and simulation engine.
         """
-        if x <= left or x >= right:
-            return 0.0
-        if x == center:
-            return 1.0
-        if x < center:
-            return (x - left) / max(center - left, 1e-9)
-        return (right - x) / max(right - center, 1e-9)
+        z_half = max(self.aim_zero_width, 0.05)
+        s_peak = max(self.aim_small_peak, z_half + 0.05)
+        l_peak = max(self.aim_large_peak, s_peak + 0.1)
+        outer = max(l_peak + 0.4, math.pi)
 
-    def _sugeno_output(self, rule_weights: Sequence[float], consequents: Sequence[float], fallback: float = 0.0) -> float:
+        theta_univ = np.linspace(-outer, outer, 201)
+        btime_univ = np.linspace(0.0, 4.0, 101)
+        tdist_univ = np.linspace(0.0, 1000.0, 101)
+        turn_univ = np.linspace(-180.0, 180.0, 181)
+        fire_univ = np.linspace(0.0, 1.0, 21)
+
+        theta_var = ctrl.Antecedent(theta_univ, "theta_delta")
+        btime_var = ctrl.Antecedent(btime_univ, "bullet_time")
+        tdist_var = ctrl.Antecedent(tdist_univ, "target_dist")
+        turn_out = ctrl.Consequent(turn_univ, "aim_turn_rate")
+        fire_out = ctrl.Consequent(fire_univ, "fire")
+
+        # linguistic labels NL, NM, NS, NZ, PS, PM, PL on heading error
+        theta_var["NL"] = fuzz.trimf(theta_univ, [-outer, -l_peak, -s_peak])
+        theta_var["NM"] = fuzz.trimf(theta_univ, [-l_peak, -s_peak, -z_half * 0.5])
+        theta_var["NS"] = fuzz.trimf(theta_univ, [-s_peak, -z_half * 0.5, 0.0])
+        theta_var["NZ"] = fuzz.trimf(theta_univ, [-z_half, 0.0, z_half])
+        theta_var["PS"] = fuzz.trimf(theta_univ, [0.0, z_half * 0.5, s_peak])
+        theta_var["PM"] = fuzz.trimf(theta_univ, [z_half * 0.5, s_peak, l_peak])
+        theta_var["PL"] = fuzz.trimf(theta_univ, [s_peak, l_peak, outer])
+
+        btime_var["S"] = fuzz.trimf(btime_univ, [0.0, 0.0, 0.8])
+        btime_var["M"] = fuzz.trimf(btime_univ, [0.4, 1.2, 2.2])
+        btime_var["L"] = fuzz.trimf(btime_univ, [1.5, 4.0, 4.0])
+
+        tdist_var["N"] = fuzz.trimf(tdist_univ, [0.0, 0.0, 350.0])
+        tdist_var["M"] = fuzz.trimf(tdist_univ, [200.0, 500.0, 800.0])
+        tdist_var["F"] = fuzz.trimf(tdist_univ, [650.0, 1000.0, 1000.0])
+
+        turn_out["NL"] = fuzz.trimf(turn_univ, [-180.0, -180.0, -110.0])
+        turn_out["NM"] = fuzz.trimf(turn_univ, [-150.0, -90.0, -35.0])
+        turn_out["NS"] = fuzz.trimf(turn_univ, [-60.0, -25.0, 0.0])
+        turn_out["NZ"] = fuzz.trimf(turn_univ, [-15.0, 0.0, 15.0])
+        turn_out["PS"] = fuzz.trimf(turn_univ, [0.0, 25.0, 60.0])
+        turn_out["PM"] = fuzz.trimf(turn_univ, [35.0, 90.0, 150.0])
+        turn_out["PL"] = fuzz.trimf(turn_univ, [110.0, 180.0, 180.0])
+
+        fire_out["N"] = fuzz.trimf(fire_univ, [0.0, 0.0, 0.5])
+        fire_out["Y"] = fuzz.trimf(fire_univ, [0.5, 1.0, 1.0])
+
+        self.aim_fis_rules = build_aim_fis_rules(
+            theta_var, btime_var, tdist_var, turn_out, fire_out
+        )
+        self._aim_sim = ctrl.ControlSystemSimulation(ctrl.ControlSystem(self.aim_fis_rules))
+
+    def _init_avoidance_fis(self):
         """
-        Computes a weighted-average zero-order Sugeno crisp output from rule strengths.
+        Initializes the avoidance Mamdani FIS universes, linguistic membership functions,
+        rule tuple (avoidance_fis_rules), and simulation engine.
         """
-        total_weight = sum(rule_weights)
-        if total_weight <= 1e-9:
-            return fallback
-        return sum(w * c for w, c in zip(rule_weights, consequents)) / total_weight
+        close_max = max(self.evade_close_d_max, 5.0)
+        mid_peak = max(self.evade_mid_d_peak, close_max + 5.0)
+        far_peak = max(mid_peak * 1.6, mid_peak + 40.0)
+        d_max = far_peak * 1.5
+
+        soon_max = max(self.evade_soon_t_max, 0.1)
+        later_peak = max(self.evade_later_t_peak, soon_max + 0.2)
+        t_max = max(later_peak * 1.6, self.max_lookahead)
+
+        deadband = max(self.evade_lat_deadband, 0.01)
+        lat_peak = max(self.evade_lat_peak, deadband + 0.1)
+        lat_outer = max(lat_peak * 2.0, lat_peak + 0.5)
+
+        d_univ = np.linspace(-close_max, d_max, 121)
+        t_univ = np.linspace(0.0, t_max, 101)
+        lon_univ = np.linspace(-2.0, 2.0, 101)
+        lat_univ = np.linspace(-lat_outer, lat_outer, 141)
+        turn_univ = np.linspace(-180.0, 180.0, 181)
+        weight_univ = np.linspace(0.0, 1.0, 51)
+        thrust_univ = np.linspace(-480.0, 480.0, 121)
+
+        d_var = ctrl.Antecedent(d_univ, "min_d_cpa")
+        t_var = ctrl.Antecedent(t_univ, "min_t_cpa")
+        lon_var = ctrl.Antecedent(lon_univ, "longitudinal_escape")
+        lat_var = ctrl.Antecedent(lat_univ, "lateral_escape")
+
+        evade_turn_out = ctrl.Consequent(turn_univ, "evade_turn_rate")
+        weight_out = ctrl.Consequent(weight_univ, "evasion_weight")
+        thrust_out = ctrl.Consequent(thrust_univ, "thrust")
+
+        d_var["N"] = fuzz.trimf(d_univ, [-close_max, 0.0, close_max])
+        d_var["M"] = fuzz.trimf(d_univ, [close_max * 0.5, mid_peak, far_peak])
+        d_var["F"] = fuzz.trimf(d_univ, [mid_peak, far_peak, d_max])
+
+        t_var["S"] = fuzz.trimf(t_univ, [0.0, soon_max * 0.25, soon_max])
+        t_var["M"] = fuzz.trimf(t_univ, [soon_max * 0.6, later_peak, t_max])
+        t_var["L"] = fuzz.trimf(t_univ, [later_peak, t_max, t_max])
+
+        # linguistic labels NL, NM, NS, NZ, PS, PM, PL on longitudinal_escape and lateral_escape
+        lon_var["NL"] = fuzz.trimf(lon_univ, [-2.0, -1.2, -0.5])
+        lon_var["NM"] = fuzz.trimf(lon_univ, [-0.8, -0.35, -0.1])
+        lon_var["NS"] = fuzz.trimf(lon_univ, [-0.25, -0.08, 0.0])
+        lon_var["NZ"] = fuzz.trimf(lon_univ, [-0.05, 0.0, 0.05])
+        lon_var["PS"] = fuzz.trimf(lon_univ, [0.0, 0.15, 0.4])
+        lon_var["PM"] = fuzz.trimf(lon_univ, [0.25, 0.6, 1.1])
+        lon_var["PL"] = fuzz.trimf(lon_univ, [0.8, 1.4, 2.0])
+
+        lat_var["NL"] = fuzz.trimf(lat_univ, [-lat_outer, -lat_peak, -deadband * 1.5])
+        lat_var["NM"] = fuzz.trimf(lat_univ, [-lat_peak, -deadband * 1.2, -deadband * 0.5])
+        lat_var["NS"] = fuzz.trimf(lat_univ, [-deadband * 1.2, -deadband * 0.5, 0.0])
+        lat_var["NZ"] = fuzz.trimf(lat_univ, [-deadband, 0.0, deadband])
+        lat_var["PS"] = fuzz.trimf(lat_univ, [0.0, deadband * 0.5, deadband * 1.2])
+        lat_var["PM"] = fuzz.trimf(lat_univ, [deadband * 0.5, deadband * 1.2, lat_peak])
+        lat_var["PL"] = fuzz.trimf(lat_univ, [deadband * 1.5, lat_peak, lat_outer])
+
+        evade_turn_out["NL"] = fuzz.trimf(turn_univ, [-180.0, -180.0, -110.0])
+        evade_turn_out["NM"] = fuzz.trimf(turn_univ, [-150.0, -90.0, -35.0])
+        evade_turn_out["NS"] = fuzz.trimf(turn_univ, [-60.0, -25.0, 0.0])
+        evade_turn_out["NZ"] = fuzz.trimf(turn_univ, [-15.0, 0.0, 15.0])
+        evade_turn_out["PS"] = fuzz.trimf(turn_univ, [0.0, 25.0, 60.0])
+        evade_turn_out["PM"] = fuzz.trimf(turn_univ, [35.0, 90.0, 150.0])
+        evade_turn_out["PL"] = fuzz.trimf(turn_univ, [110.0, 180.0, 180.0])
+
+        weight_out["NZ"] = fuzz.trimf(weight_univ, [0.0, 0.0, 0.15])
+        weight_out["PS"] = fuzz.trimf(weight_univ, [0.1, 0.3, 0.55])
+        weight_out["PM"] = fuzz.trimf(weight_univ, [0.45, 0.7, 0.9])
+        weight_out["PL"] = fuzz.trimf(weight_univ, [0.8, 1.0, 1.0])
+
+        thrust_out["NL"] = fuzz.trimf(thrust_univ, [-480.0, -480.0, -240.0])
+        thrust_out["NS"] = fuzz.trimf(thrust_univ, [-320.0, -120.0, 0.0])
+        thrust_out["NZ"] = fuzz.trimf(thrust_univ, [-50.0, 0.0, 50.0])
+        thrust_out["PS"] = fuzz.trimf(thrust_univ, [0.0, 120.0, 240.0])
+        thrust_out["PM"] = fuzz.trimf(thrust_univ, [160.0, 280.0, 400.0])
+        thrust_out["PL"] = fuzz.trimf(thrust_univ, [320.0, 480.0, 480.0])
+
+        self.avoidance_fis_rules = build_avoidance_fis_rules(
+            d_var, t_var, lon_var, lat_var, evade_turn_out, weight_out, thrust_out
+        )
+        self._avoidance_sim = ctrl.ControlSystemSimulation(
+            ctrl.ControlSystem(self.avoidance_fis_rules)
+        )
 
     def evaluate_aim_fis(self, theta_delta: float, bullet_time: float, target_dist: float) -> Tuple[float, bool]:
         """
-        Evaluates fuzzy rules for target alignment and firing readiness using
-        GA-parameterized angle membership boundaries.
+        Evaluates the aimbot Mamdani FIS using skfuzzy ControlSystemSimulation.
 
         Arguments:
             theta_delta (float): wrapped heading error in radians within (-pi, pi)
@@ -169,33 +297,14 @@ class DionController(KesslerController):
         Returns:
             tuple[float, bool]: commanded aim_turn_rate in deg/s and fire trigger flag
         """
-        # enforce ordered boundary spacing from GA genes
-        z_half = max(self.aim_zero_width, 0.05)
-        s_peak = max(self.aim_small_peak, z_half + 0.05)
-        l_peak = max(self.aim_large_peak, s_peak + 0.1)
-        outer = max(l_peak + 0.4, math.pi)
+        self._aim_sim.input["theta_delta"] = float(np.clip(theta_delta, -math.pi, math.pi))
+        self._aim_sim.input["bullet_time"] = float(np.clip(bullet_time, 0.0, 4.0))
+        self._aim_sim.input["target_dist"] = float(np.clip(target_dist, 0.0, 1000.0))
+        self._aim_sim.compute()
 
-        # triangular memberships for heading error theta_delta (rad)
-        mu_neg_large = self._tri_membership(theta_delta, -outer, -l_peak, -s_peak)
-        mu_neg_small = self._tri_membership(theta_delta, -l_peak, -s_peak, -z_half * 0.25)
-        mu_zero = self._tri_membership(theta_delta, -z_half, 0.0, z_half)
-        mu_pos_small = self._tri_membership(theta_delta, z_half * 0.25, s_peak, l_peak)
-        mu_pos_large = self._tri_membership(theta_delta, s_peak, l_peak, outer)
-
-        # sugeno rules map angular error to turn rate (deg/s)
-        rule_weights = (
-            mu_neg_large,
-            mu_neg_small,
-            mu_zero,
-            mu_pos_small,
-            mu_pos_large,
-        )
-        consequents = (-180.0, -65.0, 0.0, 65.0, 180.0)
-        aim_turn_rate = self._sugeno_output(rule_weights, consequents, fallback=0.0)
-
-        # fire when aligned inside zero-error band and valid intercept exists
-        should_fire = bool(mu_zero > 0.35 and bullet_time >= 0.0 and target_dist > 0.0)
-        return aim_turn_rate, should_fire
+        turn_val = float(self._aim_sim.output.get("aim_turn_rate", 0.0))
+        fire_val = float(self._aim_sim.output.get("fire", 0.0))
+        return turn_val, bool(fire_val >= 0.5)
 
     def evaluate_avoidance_fis(
         self,
@@ -205,8 +314,7 @@ class DionController(KesslerController):
         lateral_escape: float,
     ) -> Tuple[float, float, float]:
         """
-        Evaluates fuzzy rules for collision avoidance turn rate and evasion blend weight
-        using GA-parameterized clearance, time-to-CPA, and lateral escape boundaries.
+        Evaluates the avoidance Mamdani FIS using skfuzzy ControlSystemSimulation.
 
         Arguments:
             min_d_cpa (float): closest approach clearance margin in pixels
@@ -217,64 +325,29 @@ class DionController(KesslerController):
         Returns:
             tuple[float, float, float]: evade_turn_rate (deg/s), evasion_weight in [0, 1], and thrust
         """
-        # enforce ordered clearance boundaries (px) from GA genes
         close_max = max(self.evade_close_d_max, 5.0)
         mid_peak = max(self.evade_mid_d_peak, close_max + 5.0)
         far_peak = max(mid_peak * 1.6, mid_peak + 40.0)
+        d_max = far_peak * 1.5
 
-        close_d = self._tri_membership(min_d_cpa, -close_max, 0.0, close_max)
-        mid_d = self._tri_membership(min_d_cpa, close_max * 0.5, mid_peak, far_peak)
-        far_d = self._tri_membership(min_d_cpa, mid_peak, far_peak, far_peak * 1.5)
-
-        # enforce ordered time-to-CPA boundaries (s) from GA genes
         soon_max = max(self.evade_soon_t_max, 0.1)
         later_peak = max(self.evade_later_t_peak, soon_max + 0.2)
-        later_max = max(later_peak * 1.6, self.max_lookahead)
+        t_max = max(later_peak * 1.6, self.max_lookahead)
 
-        soon_t = self._tri_membership(min_t_cpa, 0.0, soon_max * 0.25, soon_max)
-        later_t = self._tri_membership(min_t_cpa, soon_max * 0.6, later_peak, later_max)
-
-        # enforce ordered lateral escape boundaries (+ turns left, - turns right)
         deadband = max(self.evade_lat_deadband, 0.01)
         lat_peak = max(self.evade_lat_peak, deadband + 0.1)
         lat_outer = max(lat_peak * 2.0, lat_peak + 0.5)
 
-        lat_right = self._tri_membership(lateral_escape, -lat_outer, -lat_peak, -deadband)
-        lat_center = self._tri_membership(lateral_escape, -deadband * 2.0, 0.0, deadband * 2.0)
-        lat_left = self._tri_membership(lateral_escape, deadband, lat_peak, lat_outer)
+        self._avoidance_sim.input["min_d_cpa"] = float(np.clip(min_d_cpa, -close_max, d_max))
+        self._avoidance_sim.input["min_t_cpa"] = float(np.clip(min_t_cpa, 0.0, t_max))
+        self._avoidance_sim.input["longitudinal_escape"] = float(np.clip(longitudinal_escape, -2.0, 2.0))
+        self._avoidance_sim.input["lateral_escape"] = float(np.clip(lateral_escape, -lat_outer, lat_outer))
+        self._avoidance_sim.compute()
 
-        # sugeno rules for evade_turn_rate
-        w_turn_right = max(min(close_d, soon_t, lat_right), min(mid_d, soon_t, lat_right) * 0.7)
-        w_turn_slight_right = min(mid_d, later_t, lat_right)
-        w_turn_hold = max(min(far_d, later_t), lat_center * 0.5)
-        w_turn_slight_left = min(mid_d, later_t, lat_left)
-        w_turn_left = max(min(close_d, soon_t, lat_left), min(mid_d, soon_t, lat_left) * 0.7)
-
-        evade_turn_rate = self._sugeno_output(
-            (w_turn_right, w_turn_slight_right, w_turn_hold, w_turn_slight_left, w_turn_left),
-            (-180.0, -60.0, 0.0, 60.0, 180.0),
-            fallback=0.0,
-        )
-
-        # sugeno rules for evasion_weight in [0, 1]
-        w_high_blend = min(close_d, soon_t)
-        w_med_blend = max(min(close_d, later_t), min(mid_d, soon_t))
-        w_low_blend = max(min(mid_d, later_t), far_d)
-
-        evasion_weight = self._sugeno_output(
-            (w_high_blend, w_med_blend, w_low_blend),
-            (1.0, 0.55, 0.1),
-            fallback=0.0,
-        )
-        evasion_weight = float(np.clip(evasion_weight, 0.0, 1.0))
-
-        # use longitudinal repulsion to brake/reverse when obstacle is ahead, else thrust forward
-        if longitudinal_escape < -1e-4:
-            thrust = float(np.clip(longitudinal_escape * 480.0, -480.0, 480.0))
-        else:
-            thrust = 240.0
-
-        return evade_turn_rate, evasion_weight, thrust
+        evade_turn = float(self._avoidance_sim.output.get("evade_turn_rate", 0.0))
+        evade_weight = float(np.clip(self._avoidance_sim.output.get("evasion_weight", 0.0), 0.0, 1.0))
+        thrust_val = float(self._avoidance_sim.output.get("thrust", 0.0))
+        return evade_turn, evade_weight, thrust_val
 
     def compute_aim_intercept(self, ship_state, game_state, bullet_speed: float = 800.0):
         """
@@ -460,7 +533,7 @@ class DionController(KesslerController):
 
         self.bullet_time, self.theta_delta = self.compute_aim_intercept(ship_state, game_state)
 
-        # evaluate aimbot and avoidance fuzzy rule bases
+        # evaluate aimbot and avoidance Mamdani rule bases
         self.aim_turn_rate, self.fire = self.evaluate_aim_fis(
             self.theta_delta, self.bullet_time, self.target_dist
         )
