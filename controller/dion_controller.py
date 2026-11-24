@@ -18,6 +18,15 @@ class DionController(KesslerController):
         "clearance_damping",
         "time_damping",
         "threat_target_weight",
+        "aim_zero_width",
+        "aim_small_peak",
+        "aim_large_peak",
+        "evade_close_d_max",
+        "evade_mid_d_peak",
+        "evade_soon_t_max",
+        "evade_later_t_peak",
+        "evade_lat_deadband",
+        "evade_lat_peak",
     )
 
     DEFAULT_CHROMOSOME = (
@@ -27,6 +36,15 @@ class DionController(KesslerController):
         15.0,
         0.2,
         5.0,
+        0.25,
+        0.5,
+        1.2,
+        48.0,
+        60.0,
+        1.0,
+        1.6,
+        0.15,
+        0.8,
     )
 
     GA_PARAM_BOUNDS = (
@@ -36,6 +54,15 @@ class DionController(KesslerController):
         (1.0, 50.0),
         (0.05, 2.0),
         (0.0, 25.0),
+        (0.05, 0.8),
+        (0.15, 1.2),
+        (0.4, 2.5),
+        (10.0, 140.0),
+        (25.0, 220.0),
+        (0.2, 3.0),
+        (0.6, 5.0),
+        (0.02, 0.6),
+        (0.2, 2.5),
     )
 
     def __init__(self, chromosome: Optional[Sequence[float]] = None):
@@ -49,6 +76,15 @@ class DionController(KesslerController):
         self.clearance_damping = self.ga_params["clearance_damping"]
         self.time_damping = self.ga_params["time_damping"]
         self.threat_target_weight = self.ga_params["threat_target_weight"]
+        self.aim_zero_width = self.ga_params["aim_zero_width"]
+        self.aim_small_peak = self.ga_params["aim_small_peak"]
+        self.aim_large_peak = self.ga_params["aim_large_peak"]
+        self.evade_close_d_max = self.ga_params["evade_close_d_max"]
+        self.evade_mid_d_peak = self.ga_params["evade_mid_d_peak"]
+        self.evade_soon_t_max = self.ga_params["evade_soon_t_max"]
+        self.evade_later_t_peak = self.ga_params["evade_later_t_peak"]
+        self.evade_lat_deadband = self.ga_params["evade_lat_deadband"]
+        self.evade_lat_peak = self.ga_params["evade_lat_peak"]
 
         # shared per-step ship and target state
         self.ship_pos = np.zeros(2)
@@ -98,6 +134,147 @@ class DionController(KesslerController):
             name: float(val)
             for name, val in zip(self.GA_PARAM_NAMES, genes)
         }
+
+    def _tri_membership(self, x: float, left: float, center: float, right: float) -> float:
+        """
+        Evaluates a triangular fuzzy membership degree in [0.0, 1.0] for scalar input x.
+        """
+        if x <= left or x >= right:
+            return 0.0
+        if x == center:
+            return 1.0
+        if x < center:
+            return (x - left) / max(center - left, 1e-9)
+        return (right - x) / max(right - center, 1e-9)
+
+    def _sugeno_output(self, rule_weights: Sequence[float], consequents: Sequence[float], fallback: float = 0.0) -> float:
+        """
+        Computes a weighted-average zero-order Sugeno crisp output from rule strengths.
+        """
+        total_weight = sum(rule_weights)
+        if total_weight <= 1e-9:
+            return fallback
+        return sum(w * c for w, c in zip(rule_weights, consequents)) / total_weight
+
+    def evaluate_aim_fis(self, theta_delta: float, bullet_time: float, target_dist: float) -> Tuple[float, bool]:
+        """
+        Evaluates fuzzy rules for target alignment and firing readiness using
+        GA-parameterized angle membership boundaries.
+
+        Arguments:
+            theta_delta (float): wrapped heading error in radians within (-pi, pi)
+            bullet_time (float): estimated bullet intercept time in seconds
+            target_dist (float): distance to selected target asteroid in pixels
+
+        Returns:
+            tuple[float, bool]: commanded aim_turn_rate in deg/s and fire trigger flag
+        """
+        # enforce ordered boundary spacing from GA genes
+        z_half = max(self.aim_zero_width, 0.05)
+        s_peak = max(self.aim_small_peak, z_half + 0.05)
+        l_peak = max(self.aim_large_peak, s_peak + 0.1)
+        outer = max(l_peak + 0.4, math.pi)
+
+        # triangular memberships for heading error theta_delta (rad)
+        mu_neg_large = self._tri_membership(theta_delta, -outer, -l_peak, -s_peak)
+        mu_neg_small = self._tri_membership(theta_delta, -l_peak, -s_peak, -z_half * 0.25)
+        mu_zero = self._tri_membership(theta_delta, -z_half, 0.0, z_half)
+        mu_pos_small = self._tri_membership(theta_delta, z_half * 0.25, s_peak, l_peak)
+        mu_pos_large = self._tri_membership(theta_delta, s_peak, l_peak, outer)
+
+        # sugeno rules map angular error to turn rate (deg/s)
+        rule_weights = (
+            mu_neg_large,
+            mu_neg_small,
+            mu_zero,
+            mu_pos_small,
+            mu_pos_large,
+        )
+        consequents = (-180.0, -65.0, 0.0, 65.0, 180.0)
+        aim_turn_rate = self._sugeno_output(rule_weights, consequents, fallback=0.0)
+
+        # fire when aligned inside zero-error band and valid intercept exists
+        should_fire = bool(mu_zero > 0.35 and bullet_time >= 0.0 and target_dist > 0.0)
+        return aim_turn_rate, should_fire
+
+    def evaluate_avoidance_fis(
+        self,
+        min_d_cpa: float,
+        min_t_cpa: float,
+        longitudinal_escape: float,
+        lateral_escape: float,
+    ) -> Tuple[float, float, float]:
+        """
+        Evaluates fuzzy rules for collision avoidance turn rate and evasion blend weight
+        using GA-parameterized clearance, time-to-CPA, and lateral escape boundaries.
+
+        Arguments:
+            min_d_cpa (float): closest approach clearance margin in pixels
+            min_t_cpa (float): time to closest approach in seconds
+            longitudinal_escape (float): signed repulsion projected onto ship forward axis
+            lateral_escape (float): signed repulsion projected onto ship left axis
+
+        Returns:
+            tuple[float, float, float]: evade_turn_rate (deg/s), evasion_weight in [0, 1], and thrust
+        """
+        # enforce ordered clearance boundaries (px) from GA genes
+        close_max = max(self.evade_close_d_max, 5.0)
+        mid_peak = max(self.evade_mid_d_peak, close_max + 5.0)
+        far_peak = max(mid_peak * 1.6, mid_peak + 40.0)
+
+        close_d = self._tri_membership(min_d_cpa, -close_max, 0.0, close_max)
+        mid_d = self._tri_membership(min_d_cpa, close_max * 0.5, mid_peak, far_peak)
+        far_d = self._tri_membership(min_d_cpa, mid_peak, far_peak, far_peak * 1.5)
+
+        # enforce ordered time-to-CPA boundaries (s) from GA genes
+        soon_max = max(self.evade_soon_t_max, 0.1)
+        later_peak = max(self.evade_later_t_peak, soon_max + 0.2)
+        later_max = max(later_peak * 1.6, self.max_lookahead)
+
+        soon_t = self._tri_membership(min_t_cpa, 0.0, soon_max * 0.25, soon_max)
+        later_t = self._tri_membership(min_t_cpa, soon_max * 0.6, later_peak, later_max)
+
+        # enforce ordered lateral escape boundaries (+ turns left, - turns right)
+        deadband = max(self.evade_lat_deadband, 0.01)
+        lat_peak = max(self.evade_lat_peak, deadband + 0.1)
+        lat_outer = max(lat_peak * 2.0, lat_peak + 0.5)
+
+        lat_right = self._tri_membership(lateral_escape, -lat_outer, -lat_peak, -deadband)
+        lat_center = self._tri_membership(lateral_escape, -deadband * 2.0, 0.0, deadband * 2.0)
+        lat_left = self._tri_membership(lateral_escape, deadband, lat_peak, lat_outer)
+
+        # sugeno rules for evade_turn_rate
+        w_turn_right = max(min(close_d, soon_t, lat_right), min(mid_d, soon_t, lat_right) * 0.7)
+        w_turn_slight_right = min(mid_d, later_t, lat_right)
+        w_turn_hold = max(min(far_d, later_t), lat_center * 0.5)
+        w_turn_slight_left = min(mid_d, later_t, lat_left)
+        w_turn_left = max(min(close_d, soon_t, lat_left), min(mid_d, soon_t, lat_left) * 0.7)
+
+        evade_turn_rate = self._sugeno_output(
+            (w_turn_right, w_turn_slight_right, w_turn_hold, w_turn_slight_left, w_turn_left),
+            (-180.0, -60.0, 0.0, 60.0, 180.0),
+            fallback=0.0,
+        )
+
+        # sugeno rules for evasion_weight in [0, 1]
+        w_high_blend = min(close_d, soon_t)
+        w_med_blend = max(min(close_d, later_t), min(mid_d, soon_t))
+        w_low_blend = max(min(mid_d, later_t), far_d)
+
+        evasion_weight = self._sugeno_output(
+            (w_high_blend, w_med_blend, w_low_blend),
+            (1.0, 0.55, 0.1),
+            fallback=0.0,
+        )
+        evasion_weight = float(np.clip(evasion_weight, 0.0, 1.0))
+
+        # use longitudinal repulsion to brake/reverse when obstacle is ahead, else thrust forward
+        if longitudinal_escape < -1e-4:
+            thrust = float(np.clip(longitudinal_escape * 480.0, -480.0, 480.0))
+        else:
+            thrust = 240.0
+
+        return evade_turn_rate, evasion_weight, thrust
 
     def compute_aim_intercept(self, ship_state, game_state, bullet_speed: float = 800.0):
         """
@@ -283,6 +460,14 @@ class DionController(KesslerController):
 
         self.bullet_time, self.theta_delta = self.compute_aim_intercept(ship_state, game_state)
 
+        # evaluate aimbot and avoidance fuzzy rule bases
+        self.aim_turn_rate, self.fire = self.evaluate_aim_fis(
+            self.theta_delta, self.bullet_time, self.target_dist
+        )
+        self.evade_turn_rate, self.evasion_weight, self.thrust = self.evaluate_avoidance_fis(
+            self.min_d_cpa, self.min_t_cpa, self.longitudinal_escape, self.lateral_escape
+        )
+
         # clamp evasion blend weight to [0, 1] and fuse aim and evasion turn rates
         evasion_blend = float(np.clip(self.evasion_weight, 0.0, 1.0))
         blended_turn_rate = (
@@ -290,6 +475,8 @@ class DionController(KesslerController):
             + evasion_blend * self.evade_turn_rate
         )
         self.turn_rate = float(np.clip(blended_turn_rate, *ship_state.turn_rate_range))
+        self.thrust = float(np.clip(self.thrust, *ship_state.thrust_range))
+        self.fire = bool(self.fire and ship_state.can_fire)
 
         return self.thrust, self.turn_rate, self.fire, self.drop_mine
 
