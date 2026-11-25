@@ -34,13 +34,11 @@ def build_aim_fis_rules(theta_var, btime_var, turn_out, fire_out):
         ctrl.Rule(theta_var["PS"], turn_out["PS"]),
         ctrl.Rule(theta_var["PL"], turn_out["PL"]),
 
-        # Firing gate (tightened to Z & S so aim_zero_width actively tunes accuracy)
-        ctrl.Rule(theta_var["Z"] & btime_var["S"], fire_out["Y"]),
-        ctrl.Rule(theta_var["Z"] & btime_var["L"], fire_out["N"]),
-        ctrl.Rule(
-            theta_var["NL"] | theta_var["NS"] | theta_var["PS"] | theta_var["PL"],
-            fire_out["N"],
-        ),
+        # Firing gate: always fire when locked on (Z); widen to NS/PS when close (S)
+        ctrl.Rule(theta_var["Z"], fire_out["Y"]),
+        ctrl.Rule((theta_var["NS"] | theta_var["PS"]) & btime_var["S"], fire_out["Y"]),
+        ctrl.Rule((theta_var["NS"] | theta_var["PS"]) & btime_var["L"], fire_out["N"]),
+        ctrl.Rule(theta_var["NL"] | theta_var["PL"], fire_out["N"]),
     )
 
 

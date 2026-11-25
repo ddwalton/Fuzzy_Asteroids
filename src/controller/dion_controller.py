@@ -692,19 +692,20 @@ class DionController(KesslerController):
         )
 
         # --- 2. Aim FIS ---
-        z_half = max(self.aim_zero_width, 0.05)
-        s_peak = max(self.aim_small_peak, z_half + 0.05)
-        outer = max(self.aim_large_peak + 0.4, math.pi)
-        l_peak = min(max(self.aim_large_peak, s_peak + 0.1), outer - 0.05)
+        z_half = max(self.aim_zero_width, 0.03)
+        s_peak = max(self.aim_small_peak, z_half + 0.04)
+        l_peak = max(self.aim_large_peak, s_peak + 0.06)
+        outer = max(l_peak + 0.2, math.pi)
+        s_inner = z_half * 0.5  # prevents NS/PS from contesting fire_out["Y"] at theta ≈ 0
 
-        theta_univ = np.linspace(-outer, outer, 121)
+        theta_univ = np.linspace(-outer, outer, 361)
         theta_in_spec = _make_input_spec(
             theta_univ,
             (
                 _trapmf(theta_univ, -outer, -outer, -l_peak, -s_peak),
-                _safe_trimf(theta_univ, [-l_peak, -s_peak, 0.0]),
+                _safe_trimf(theta_univ, [-l_peak, -s_peak, -s_inner]),
                 _safe_trimf(theta_univ, [-z_half, 0.0, z_half]),
-                _safe_trimf(theta_univ, [0.0, s_peak, l_peak]),
+                _safe_trimf(theta_univ, [s_inner, s_peak, l_peak]),
                 _trapmf(theta_univ, s_peak, l_peak, outer, outer),
             ),
         )
@@ -725,6 +726,9 @@ class DionController(KesslerController):
         at_s = _clamp(self.aim_turn_small_peak, at_z + 5.0, 140.0)
         at_l = _clamp(self.aim_turn_large_start, at_s + 10.0, 170.0)
         at_s_outer = min(180.0, max(at_l + (180.0 - at_l) / 3.0, at_s * 2.0))
+        # Centroid of PL = [at_l, 180, 180] is (at_l + 360) / 3; precompute scale to hit full 180 deg/s
+        self._aim_turn_scale = 180.0 / max((at_l + 360.0) / 3.0, 60.0)
+
         aim_turn_out_spec = _make_output_spec(
             turn_univ,
             (
@@ -1385,10 +1389,11 @@ class DionController(KesslerController):
             * lateral_turn_need
         )
 
-        # Compensate for Mamdani centroid ceiling (120 -> 180 deg/s, 400 -> 480 px/s^2)
+        # Compensate for Mamdani centroid ceilings so both aim and evade hit full ±180 deg/s
+        scaled_aim_turn = self.aim_turn_rate * self._aim_turn_scale
         scaled_evade_turn = self.evade_turn_rate * 1.5
         blended_turn_rate = (
-            (1.0 - turn_evasion_weight) * self.aim_turn_rate
+            (1.0 - turn_evasion_weight) * scaled_aim_turn
             + turn_evasion_weight * scaled_evade_turn
         )
         turn_lo, turn_hi = ship_state.turn_rate_range
@@ -1403,10 +1408,10 @@ class DionController(KesslerController):
         thrust_lo, thrust_hi = ship_state.thrust_range
         self.thrust = _clamp(active_thrust + braking_thrust, thrust_lo, thrust_hi)
 
-        # Fire on primary target OR opportunistically on any rock crossing our sights mid-dodge
+        # Fire on primary target OR opportunistically on any rock crossing our sights while turning/dodging
         opportunistic = (
             self.has_opportunistic_shot(game_state, forward_vec)
-            if (not fire_cmd and turn_evasion_weight > 0.15)
+            if (not fire_cmd and ship_state.can_fire)
             else False
         )
         self.fire = bool(
