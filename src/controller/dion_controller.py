@@ -379,6 +379,7 @@ class _FastMamdaniFIS:
 
 class DionController(KesslerController):
     GA_PARAM_NAMES = (
+        # Stage 1 (17 genes)
         "max_lookahead",
         "cpa_dist_threshold",
         "cpa_time_threshold",
@@ -396,26 +397,21 @@ class DionController(KesslerController):
         "evade_lat_peak",
         "mine_safety_radius",
         "mine_trigger_radius",
-    )
-
-    DEFAULT_CHROMOSOME = (
-        4.0,     # max_lookahead
-        120.0,   # cpa_dist_threshold
-        2.5,     # cpa_time_threshold
-        10.0,    # clearance_damping
-        0.5,     # time_damping
-        12.0,    # threat_target_weight
-        0.26,    # aim_zero_width
-        0.55,    # aim_small_peak
-        1.4,     # aim_large_peak
-        55.0,    # evade_close_d_max
-        110.0,   # evade_mid_d_peak
-        1.2,     # evade_soon_t_max
-        2.4,     # evade_later_t_peak
-        0.12,    # evade_lat_deadband
-        0.85,    # evade_lat_peak
-        80.0,    # mine_safety_radius
-        150.0,   # mine_trigger_radius
+        # Stage 2 FIS boundaries & arbitration (14 genes)
+        "btime_long_min",
+        "btime_short_max",
+        "aim_turn_z_half",
+        "aim_turn_small_peak",
+        "aim_turn_large_start",
+        "evade_lon_deadband",
+        "ev_turn_z_half",
+        "thrust_z_half",
+        "thrust_small_peak",
+        "thrust_large_start",
+        "evade_blend_floor",
+        "turn_evade_floor",
+        "lat_turn_floor",
+        "braking_gain",
     )
 
     GA_PARAM_BOUNDS = (
@@ -436,6 +432,31 @@ class DionController(KesslerController):
         (0.2, 1.0),    # evade_lat_peak (matches normalized [-1, 1] lateral_escape)
         (10.0, 150.0), # mine_safety_radius
         (60.0, 300.0), # mine_trigger_radius
+        (0.40, 2.00),    # btime_long_min
+        (0.80, 3.00),    # btime_short_max
+        (5.0, 40.0),     # aim_turn_z_half
+        (25.0, 95.0),    # aim_turn_small_peak
+        (60.0, 150.0),   # aim_turn_large_start
+        (0.05, 0.45),    # evade_lon_deadband
+        (5.0, 60.0),     # ev_turn_z_half
+        (10.0, 100.0),   # thrust_z_half
+        (70.0, 240.0),   # thrust_small_peak
+        (160.0, 380.0),  # thrust_large_start
+        (0.05, 0.55),    # evade_blend_floor
+        (0.05, 0.55),    # turn_evade_floor
+        (0.10, 0.70),    # lat_turn_floor
+        (0.40, 2.50),    # braking_gain
+    )
+
+    DEFAULT_CHROMOSOME = (
+        # Converged Stage 1 (79.382)
+        6.0366, 129.6689, 4.1695, 4.0295, 0.8593, 0.6935,
+        0.5349, 0.5849, 1.4000, 27.5525, 156.7442, 0.7607,
+        4.8126, 0.2396, 0.5182, 85.7648, 60.3828,
+        # Exact current hardcoded defaults for Stage 2
+        1.0000, 1.5000, 15.0000, 45.0000, 90.0000,
+        0.1500, 20.0000, 40.0000, 140.0000, 240.0000,
+        0.2500, 0.2000, 0.3500, 1.2000,
     )
 
     # Process-wide cache of static FIS assets & compiled rule tables
@@ -492,23 +513,6 @@ class DionController(KesslerController):
                 _safe_trimf(threat_univ, [0.55, 0.90, 1.0]),
             ),
         )
-        btime_in_spec = _make_input_spec(
-            btime_univ,
-            (
-                _safe_trimf(btime_univ, [0.0, 0.0, 1.5]),
-                _safe_trimf(btime_univ, [1.0, 4.0, 4.0]),
-            ),
-        )
-        aim_turn_out_spec = _make_output_spec(
-            turn_univ,
-            (
-                _safe_trimf(turn_univ, [-180.0, -180.0, -90.0]),
-                _safe_trimf(turn_univ, [-120.0, -45.0, 0.0]),
-                _safe_trimf(turn_univ, [-15.0, 0.0, 15.0]),
-                _safe_trimf(turn_univ, [0.0, 45.0, 120.0]),
-                _safe_trimf(turn_univ, [90.0, 180.0, 180.0]),
-            ),
-        )
         fire_out_spec = _make_output_spec(
             fire_univ,
             (
@@ -522,32 +526,6 @@ class DionController(KesslerController):
                 _safe_trimf(threat_univ, [0.0, 0.0, 0.35]),
                 _safe_trimf(threat_univ, [0.2, 0.5, 0.8]),
                 _safe_trimf(threat_univ, [0.65, 1.0, 1.0]),
-            ),
-        )
-        lon_in_spec = _make_input_spec(
-            lon_univ,
-            (
-                _safe_trimf(lon_univ, [-1.0, -1.0, 0.0]),
-                _safe_trimf(lon_univ, [-0.15, 0.0, 0.15]),
-                _safe_trimf(lon_univ, [0.0, 1.0, 1.0]),
-            ),
-        )
-        ev_turn_out_spec = _make_output_spec(
-            turn_univ,
-            (
-                _safe_trimf(turn_univ, [-180.0, -180.0, 0.0]),
-                _safe_trimf(turn_univ, [-20.0, 0.0, 20.0]),
-                _safe_trimf(turn_univ, [0.0, 180.0, 180.0]),
-            ),
-        )
-        thrust_out_spec = _make_output_spec(
-            thrust_univ,
-            (
-                _safe_trimf(thrust_univ, [-480.0, -480.0, -240.0]),
-                _safe_trimf(thrust_univ, [-280.0, -140.0, 0.0]),
-                _safe_trimf(thrust_univ, [-40.0, 0.0, 40.0]),
-                _safe_trimf(thrust_univ, [0.0, 140.0, 280.0]),
-                _safe_trimf(thrust_univ, [240.0, 480.0, 480.0]),
             ),
         )
         nearby_in_spec = _make_input_spec(
@@ -566,7 +544,7 @@ class DionController(KesslerController):
             ),
         )
 
-        # Mine FIS has zero chromosome-dependent parameters, so share a single immutable instance
+        # Mine FIS still has zero chromosome-dependent parameters
         mine_fis = _FastMamdaniFIS(
             mine_rules,
             in_specs=(threat_in_spec, nearby_in_spec),
@@ -574,18 +552,17 @@ class DionController(KesslerController):
         )
 
         cls._STATIC_FIS_CACHE = {
+            "btime_univ": btime_univ,
+            "turn_univ": turn_univ,
+            "lon_univ": lon_univ,
             "lat_univ": lat_univ,
+            "thrust_univ": thrust_univ,
             "threat_rules": threat_rules,
             "aim_rules": aim_rules,
             "evasion_rules": evasion_rules,
             "threat_out_spec": threat_out_spec,
-            "btime_in_spec": btime_in_spec,
-            "aim_turn_out_spec": aim_turn_out_spec,
             "fire_out_spec": fire_out_spec,
             "threat_in_spec": threat_in_spec,
-            "lon_in_spec": lon_in_spec,
-            "ev_turn_out_spec": ev_turn_out_spec,
-            "thrust_out_spec": thrust_out_spec,
             "mine_fis": mine_fis,
         }
         return cls._STATIC_FIS_CACHE
@@ -635,6 +612,22 @@ class DionController(KesslerController):
         self.thrust = 0.0
         self.turn_rate = 0.0
         self.drop_mine = False
+
+        # Stage 2 FIS boundaries & arbitration
+        self.btime_long_min = self.ga_params["btime_long_min"]
+        self.btime_short_max = self.ga_params["btime_short_max"]
+        self.aim_turn_z_half = self.ga_params["aim_turn_z_half"]
+        self.aim_turn_small_peak = self.ga_params["aim_turn_small_peak"]
+        self.aim_turn_large_start = self.ga_params["aim_turn_large_start"]
+        self.evade_lon_deadband = self.ga_params["evade_lon_deadband"]
+        self.ev_turn_z_half = self.ga_params["ev_turn_z_half"]
+        self.thrust_z_half = self.ga_params["thrust_z_half"]
+        self.thrust_small_peak = self.ga_params["thrust_small_peak"]
+        self.thrust_large_start = self.ga_params["thrust_large_start"]
+        self.evade_blend_floor = self.ga_params["evade_blend_floor"]
+        self.turn_evade_floor = self.ga_params["turn_evade_floor"]
+        self.lat_turn_floor = self.ga_params["lat_turn_floor"]
+        self.braking_gain = self.ga_params["braking_gain"]
 
         # build 4-node NumPy Mamdani FIS tree
         self._init_fis_tree()
@@ -716,13 +709,51 @@ class DionController(KesslerController):
             ),
         )
 
+        btime_univ = cache["btime_univ"]
+        btime_long_min = _clamp(self.btime_long_min, 0.1, 3.5)
+        btime_short_max = _clamp(self.btime_short_max, btime_long_min + 0.1, 3.9)
+        btime_in_spec = _make_input_spec(
+            btime_univ,
+            (
+                _safe_trimf(btime_univ, [0.0, 0.0, btime_short_max]),
+                _safe_trimf(btime_univ, [btime_long_min, 4.0, 4.0]),
+            ),
+        )
+
+        turn_univ = cache["turn_univ"]
+        at_z = _clamp(self.aim_turn_z_half, 5.0, 60.0)
+        at_s = _clamp(self.aim_turn_small_peak, at_z + 5.0, 140.0)
+        at_l = _clamp(self.aim_turn_large_start, at_s + 10.0, 170.0)
+        at_s_outer = min(180.0, max(at_l + (180.0 - at_l) / 3.0, at_s * 2.0))
+        aim_turn_out_spec = _make_output_spec(
+            turn_univ,
+            (
+                _safe_trimf(turn_univ, [-180.0, -180.0, -at_l]),
+                _safe_trimf(turn_univ, [-at_s_outer, -at_s, 0.0]),
+                _safe_trimf(turn_univ, [-at_z, 0.0, at_z]),
+                _safe_trimf(turn_univ, [0.0, at_s, at_s_outer]),
+                _safe_trimf(turn_univ, [at_l, 180.0, 180.0]),
+            ),
+        )
+
         self._aim_fis = _FastMamdaniFIS(
             cache["aim_rules"],
-            in_specs=(theta_in_spec, cache["btime_in_spec"]),
-            out_specs=(cache["aim_turn_out_spec"], cache["fire_out_spec"]),
+            in_specs=(theta_in_spec, btime_in_spec),
+            out_specs=(aim_turn_out_spec, cache["fire_out_spec"]),
         )
 
         # --- 3. Evasion Maneuver FIS (Child of Threat FIS) ---
+        lon_univ = cache["lon_univ"]
+        lon_deadband = _clamp(self.evade_lon_deadband, 0.02, 0.8)
+        lon_in_spec = _make_input_spec(
+            lon_univ,
+            (
+                _safe_trimf(lon_univ, [-1.0, -1.0, 0.0]),
+                _safe_trimf(lon_univ, [-lon_deadband, 0.0, lon_deadband]),
+                _safe_trimf(lon_univ, [0.0, 1.0, 1.0]),
+            ),
+        )
+
         deadband = _clamp(self.evade_lat_deadband, 0.02, 0.4)
         lat_peak = _clamp(self.evade_lat_peak, deadband + 0.15, 1.0)
         self._lat_outer = 1.0
@@ -737,10 +768,36 @@ class DionController(KesslerController):
             ),
         )
 
+        ev_turn_z = _clamp(self.ev_turn_z_half, 5.0, 120.0)
+        ev_turn_out_spec = _make_output_spec(
+            turn_univ,
+            (
+                _safe_trimf(turn_univ, [-180.0, -180.0, 0.0]),
+                _safe_trimf(turn_univ, [-ev_turn_z, 0.0, ev_turn_z]),
+                _safe_trimf(turn_univ, [0.0, 180.0, 180.0]),
+            ),
+        )
+
+        thrust_univ = cache["thrust_univ"]
+        th_z = _clamp(self.thrust_z_half, 10.0, 150.0)
+        th_s = _clamp(self.thrust_small_peak, th_z + 20.0, 360.0)
+        th_l = _clamp(self.thrust_large_start, th_s + 20.0, 460.0)
+        th_s_outer = min(480.0, max(2.0 * th_s, th_l + 20.0))
+        thrust_out_spec = _make_output_spec(
+            thrust_univ,
+            (
+                _safe_trimf(thrust_univ, [-480.0, -480.0, -th_l]),
+                _safe_trimf(thrust_univ, [-th_s_outer, -th_s, 0.0]),
+                _safe_trimf(thrust_univ, [-th_z, 0.0, th_z]),
+                _safe_trimf(thrust_univ, [0.0, th_s, th_s_outer]),
+                _safe_trimf(thrust_univ, [th_l, 480.0, 480.0]),
+            ),
+        )
+
         self._evasion_fis = _FastMamdaniFIS(
             cache["evasion_rules"],
-            in_specs=(cache["threat_in_spec"], cache["lon_in_spec"], lat_in_spec),
-            out_specs=(cache["ev_turn_out_spec"], cache["thrust_out_spec"]),
+            in_specs=(cache["threat_in_spec"], lon_in_spec, lat_in_spec),
+            out_specs=(ev_turn_out_spec, thrust_out_spec),
         )
 
         # --- 4. Mine Deployment FIS (Child of Threat FIS, shared immutable instance) ---
@@ -1303,12 +1360,30 @@ class DionController(KesslerController):
             self.threat_level,
         ) = self.evaluate_fis_tree()
 
-        # Deadzone the Low-threat centroid floor
-        evasion_blend = _clamp((self.threat_level - 0.25) / 0.55, 0.0, 1.0)
+        # Deadzone the Low-threat centroid floor (preserves saturation at threat_level == 0.80)
+        blend_floor = _clamp(self.evade_blend_floor, 0.0, 0.70)
+        evasion_blend = _clamp(
+            (self.threat_level - blend_floor) / max(0.80 - blend_floor, 0.10),
+            0.0,
+            1.0,
+        )
 
-        # Decoupled turn arbitration
-        lateral_turn_need = _clamp((abs(raw_lat) - 0.35) / 0.45, 0.0, 1.0)
-        turn_evasion_weight = _clamp((evasion_blend - 0.20) / 0.55, 0.0, 1.0) * lateral_turn_need
+        # Decoupled turn arbitration (preserves saturation at |raw_lat| == 0.80, blend == 0.75)
+        lat_floor = _clamp(self.lat_turn_floor, 0.0, 0.70)
+        lateral_turn_need = _clamp(
+            (abs(raw_lat) - lat_floor) / max(0.80 - lat_floor, 0.10),
+            0.0,
+            1.0,
+        )
+        turn_floor = _clamp(self.turn_evade_floor, 0.0, 0.65)
+        turn_evasion_weight = (
+            _clamp(
+                (evasion_blend - turn_floor) / max(0.75 - turn_floor, 0.10),
+                0.0,
+                1.0,
+            )
+            * lateral_turn_need
+        )
 
         # Compensate for Mamdani centroid ceiling (120 -> 180 deg/s, 400 -> 480 px/s^2)
         scaled_evade_turn = self.evade_turn_rate * 1.5
@@ -1323,7 +1398,8 @@ class DionController(KesslerController):
         active_thrust = (thrust_cmd * 1.2) if (evasion_blend > 0.0 and repel_norm > 1e-6) else 0.0
         svx, svy = float(self.ship_vel[0]), float(self.ship_vel[1])
         forward_speed = svx * fx + svy * fy
-        braking_thrust = -1.2 * forward_speed * (1.0 - evasion_blend)
+        braking_gain = max(self.braking_gain, 0.0)
+        braking_thrust = -braking_gain * forward_speed * (1.0 - evasion_blend)
         thrust_lo, thrust_hi = ship_state.thrust_range
         self.thrust = _clamp(active_thrust + braking_thrust, thrust_lo, thrust_hi)
 
@@ -1340,7 +1416,7 @@ class DionController(KesslerController):
         ship_speed = math.hypot(svx, svy)
         self.drop_mine = bool(
             mine_cmd
-            and ship_speed >= 75.0
+            and ship_speed >= 50.0
             and ship_state.mine_cooldown <= 0.0
             and ship_state.mines_remaining > 0
         )
