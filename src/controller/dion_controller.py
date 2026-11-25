@@ -19,11 +19,12 @@ for _p in (str(_ROOT_DIR), str(_CTRL_DIR)):
         sys.path.insert(0, _p)
 
 try:
-    from controller.fis_rules import (
+    from .fis_rules import (
+        build_threat_fis_rules,
         build_aim_fis_rules,
         build_evasion_fis_rules,
         build_mine_fis_rules,
-        build_threat_fis_rules,
+        build_pvp_mine_fis_rules,
     )
 except ImportError:
     from fis_rules import (
@@ -31,8 +32,17 @@ except ImportError:
         build_evasion_fis_rules,
         build_mine_fis_rules,
         build_threat_fis_rules,
+        build_pvp_mine_fis_rules
     )
 
+try:
+    from fast_mamdani import (
+        FastMamdaniFIS
+    )
+except ImportError:
+    from .fast_mamdani import (
+        FastMamdaniFIS
+    )
 
 def _clamp(val: float, lo: float, hi: float) -> float:
     return lo if val < lo else (hi if val > hi else val)
@@ -200,181 +210,6 @@ def _compile_rule_templates(
     return flat_idx, tuple(out_n_terms), tuple(conj_rules), tuple(general_rules)
 
 
-def _eval_ast(node: Any, mu: List[float]) -> float:
-    op = node[0]
-    if op == "term":
-        return mu[node[1]]
-    if op == "and":
-        a = _eval_ast(node[1], mu)
-        if a <= 0.0:
-            return 0.0
-        b = _eval_ast(node[2], mu)
-        return a if a < b else b
-    if op == "or":
-        a = _eval_ast(node[1], mu)
-        if a >= 1.0:
-            return 1.0
-        b = _eval_ast(node[2], mu)
-        return a if a > b else b
-    if op == "not":
-        return 1.0 - _eval_ast(node[1], mu)
-    raise ValueError(f"Unsupported AST op: {op!r}")
-
-
-class _FastMamdaniFIS:
-    """Pure-NumPy / scalar Mamdani FIS matching skfuzzy semantics identically."""
-
-    __slots__ = (
-        "_in_specs",
-        "_out_specs",
-        "_total_in_terms",
-        "_out_n_terms",
-        "_conj_rules",
-        "_general_rules",
-        "_n_out",
-    )
-
-    def __init__(
-        self,
-        compiled_rules: Tuple[Any, ...],
-        in_specs: Sequence[Tuple[float, int, float, Tuple[Tuple[float, ...], ...]]],
-        out_specs: Sequence[Tuple[np.ndarray, np.ndarray, np.ndarray, Tuple[float, ...]]],
-    ):
-        total_in, out_n_terms, conj_rules, general_rules = compiled_rules
-        self._total_in_terms = total_in
-        self._out_n_terms = out_n_terms
-        self._conj_rules = conj_rules
-        self._general_rules = general_rules
-        self._in_specs = tuple(in_specs)
-        self._out_specs = tuple(out_specs)
-        self._n_out = len(out_specs)
-
-    def compute(self, inputs: Sequence[float]) -> Tuple[float, ...]:
-        # 1. Fuzzify all inputs via exact O(1) uniform-grid linear interpolation
-        mu = [0.0] * self._total_in_terms
-        m_idx = 0
-        for x, (u0, n_last, inv_step, rows) in zip(inputs, self._in_specs):
-            pos = (x - u0) * inv_step
-            if pos <= 0.0:
-                for row in rows:
-                    mu[m_idx] = row[0]
-                    m_idx += 1
-            elif pos >= n_last:
-                for row in rows:
-                    mu[m_idx] = row[n_last]
-                    m_idx += 1
-            else:
-                i = int(pos)
-                frac = pos - i
-                if frac == 0.0:
-                    for row in rows:
-                        mu[m_idx] = row[i]
-                        m_idx += 1
-                else:
-                    i1 = i + 1
-                    for row in rows:
-                        v0 = row[i]
-                        mu[m_idx] = v0 + frac * (row[i1] - v0)
-                        m_idx += 1
-
-        # 2. Evaluate rules & accumulate max firing strength per consequent term
-        out_acts = [[0.0] * n for n in self._out_n_terms]
-
-        for idxs, conseqs in self._conj_rules:
-            n_terms = len(idxs)
-            s = mu[idxs[0]]
-            if s <= 0.0:
-                continue
-            if n_terms == 2:
-                v = mu[idxs[1]]
-                if v <= 0.0:
-                    continue
-                if v < s:
-                    s = v
-            elif n_terms == 3:
-                v = mu[idxs[1]]
-                if v <= 0.0:
-                    continue
-                if v < s:
-                    s = v
-                v = mu[idxs[2]]
-                if v <= 0.0:
-                    continue
-                if v < s:
-                    s = v
-            elif n_terms > 3:
-                for k in range(1, n_terms):
-                    v = mu[idxs[k]]
-                    if v <= 0.0:
-                        s = 0.0
-                        break
-                    if v < s:
-                        s = v
-                if s <= 0.0:
-                    continue
-
-            for o_idx, t_idx, w in conseqs:
-                act = s if w == 1.0 else s * w
-                acts_o = out_acts[o_idx]
-                if act > acts_o[t_idx]:
-                    acts_o[t_idx] = act
-
-        if self._general_rules:
-            for ast, conseqs in self._general_rules:
-                s = _eval_ast(ast, mu)
-                if s <= 0.0:
-                    continue
-                for o_idx, t_idx, w in conseqs:
-                    act = s if w == 1.0 else s * w
-                    acts_o = out_acts[o_idx]
-                    if act > acts_o[t_idx]:
-                        acts_o[t_idx] = act
-
-        # 3. Clip, max-aggregate, and exact trapezoidal centroid defuzzify
-        results = [0.0] * self._n_out
-        for o_idx in range(self._n_out):
-            acts_o = out_acts[o_idx]
-            mf_arr, w_a, w_m, term_centroids = self._out_specs[o_idx]
-
-            active_k: List[int] = []
-            active_b: List[float] = []
-            for k, b in enumerate(acts_o):
-                if b > 0.0:
-                    active_k.append(k)
-                    active_b.append(b)
-
-            n_act = len(active_k)
-            if n_act == 0:
-                results[o_idx] = 0.0
-                continue
-            if n_act == 1:
-                k0 = active_k[0]
-                b0 = active_b[0]
-                if b0 >= 1.0:
-                    results[o_idx] = term_centroids[k0]
-                    continue
-                agg = np.minimum(mf_arr[k0], b0)
-            elif n_act == 2:
-                k0, k1 = active_k[0], active_k[1]
-                b0, b1 = active_b[0], active_b[1]
-                m0 = mf_arr[k0] if b0 >= 1.0 else np.minimum(mf_arr[k0], b0)
-                m1 = mf_arr[k1] if b1 >= 1.0 else np.minimum(mf_arr[k1], b1)
-                agg = np.maximum(m0, m1)
-            else:
-                k0 = active_k[0]
-                b0 = active_b[0]
-                agg = mf_arr[k0].copy() if b0 >= 1.0 else np.minimum(mf_arr[k0], b0)
-                for j in range(1, n_act):
-                    kj = active_k[j]
-                    bj = active_b[j]
-                    mj = mf_arr[kj] if bj >= 1.0 else np.minimum(mf_arr[kj], bj)
-                    np.maximum(agg, mj, out=agg)
-
-            area = float(np.dot(agg, w_a))
-            if area > 1e-30:
-                results[o_idx] = float(np.dot(agg, w_m)) / area
-
-        return tuple(results)
 
 
 class DionController(KesslerController):
@@ -412,6 +247,12 @@ class DionController(KesslerController):
         "turn_evade_floor",
         "lat_turn_floor",
         "braking_gain",
+        # Stage 3 Enemy Awareness
+        "enemy_mine_lead_time",
+        "enemy_mine_close_d",
+        "enemy_mine_mid_d",
+        "enemy_stalk_weight",
+        "enemy_ship_buffer",
     )
 
     GA_PARAM_BOUNDS = (
@@ -446,6 +287,11 @@ class DionController(KesslerController):
         (0.05, 0.55),    # turn_evade_floor
         (0.10, 0.70),    # lat_turn_floor
         (0.40, 2.50),    # braking_gain
+        (0.2, 2.5),      # enemy_mine_lead_time (s)
+        (40.0, 220.0),   # enemy_mine_close_d (px)
+        (150.0, 450.0),  # enemy_mine_mid_d (px)
+        (0.0, 2.0),      # enemy_stalk_weight
+        (40.0, 200.0),   # enemy_ship_buffer (px)
     )
 
     DEFAULT_CHROMOSOME = (
@@ -457,6 +303,12 @@ class DionController(KesslerController):
         1.0000, 1.5000, 15.0000, 45.0000, 90.0000,
         0.1500, 20.0000, 40.0000, 140.0000, 240.0000,
         0.2500, 0.2000, 0.3500, 1.2000,
+        # Stage 3
+        1.0,    # enemy_mine_lead_time
+        120.0,  # enemy_mine_close_d
+        260.0,  # enemy_mine_mid_d
+        0.8,    # enemy_stalk_weight
+        90.0,   # enemy_ship_buffer
     )
 
     # Process-wide cache of static FIS assets & compiled rule tables
@@ -476,6 +328,7 @@ class DionController(KesslerController):
         thrust_univ = np.linspace(-480.0, 480.0, 61)
         nearby_univ = np.linspace(0.0, 8.0, 41)
         mine_univ = np.linspace(0.0, 1.0, 21)
+        enemy_trap_univ = np.linspace(0.0, 450.0, 91)
 
         threat_rules = _compile_rule_templates(
             build_threat_fis_rules,
@@ -545,10 +398,28 @@ class DionController(KesslerController):
         )
 
         # Mine FIS still has zero chromosome-dependent parameters
-        mine_fis = _FastMamdaniFIS(
+        mine_fis = FastMamdaniFIS(
             mine_rules,
             in_specs=(threat_in_spec, nearby_in_spec),
             out_specs=(mine_out_spec,),
+        )
+
+        pvp_mine_rules = _compile_rule_templates(
+            build_pvp_mine_fis_rules,
+            in_specs=(
+                ("enemy_trap_dist", ("N", "M", "F")),
+                ("threat_level", ("L", "M", "H")),
+            ),
+            out_specs=(("pvp_mine", ("N", "M", "Y")),),
+        )
+
+        pvp_mine_out_spec = _make_output_spec(
+            mine_univ,
+            (
+                _safe_trimf(mine_univ, [0.0, 0.0, 0.5]),
+                _safe_trimf(mine_univ, [0.25, 0.5, 0.75]),
+                _safe_trimf(mine_univ, [0.5, 1.0, 1.0]),
+            ),
         )
 
         cls._STATIC_FIS_CACHE = {
@@ -557,12 +428,15 @@ class DionController(KesslerController):
             "lon_univ": lon_univ,
             "lat_univ": lat_univ,
             "thrust_univ": thrust_univ,
+            "enemy_trap_univ": enemy_trap_univ,
             "threat_rules": threat_rules,
             "aim_rules": aim_rules,
             "evasion_rules": evasion_rules,
+            "pvp_mine_rules": pvp_mine_rules,
             "threat_out_spec": threat_out_spec,
             "fire_out_spec": fire_out_spec,
             "threat_in_spec": threat_in_spec,
+            "pvp_mine_out_spec": pvp_mine_out_spec,
             "mine_fis": mine_fis,
         }
         return cls._STATIC_FIS_CACHE
@@ -628,8 +502,19 @@ class DionController(KesslerController):
         self.turn_evade_floor = self.ga_params["turn_evade_floor"]
         self.lat_turn_floor = self.ga_params["lat_turn_floor"]
         self.braking_gain = self.ga_params["braking_gain"]
+        
+        self._reset_pvp_trackers()
 
-        # build 4-node NumPy Mamdani FIS tree
+        self.enemy_mine_lead_time = float(self.ga_params["enemy_mine_lead_time"])
+        self.enemy_mine_close_d = float(self.ga_params["enemy_mine_close_d"])
+        self.enemy_mine_mid_d = max(
+            float(self.ga_params["enemy_mine_mid_d"]),
+            self.enemy_mine_close_d + 30.0,
+        )
+        self.enemy_stalk_weight = float(self.ga_params["enemy_stalk_weight"])
+        self.enemy_ship_buffer = float(self.ga_params["enemy_ship_buffer"])
+
+        # build 5-node NumPy Mamdani FIS tree
         self._init_fis_tree()
 
     def _unpack_chromosome(self, chromosome: Optional[Sequence[float]]) -> Dict[str, float]:
@@ -685,7 +570,7 @@ class DionController(KesslerController):
             ),
         )
 
-        self._threat_fis = _FastMamdaniFIS(
+        self._threat_fis = FastMamdaniFIS(
             cache["threat_rules"],
             in_specs=(d_in_spec, t_in_spec),
             out_specs=(cache["threat_out_spec"],),
@@ -740,7 +625,7 @@ class DionController(KesslerController):
             ),
         )
 
-        self._aim_fis = _FastMamdaniFIS(
+        self._aim_fis = FastMamdaniFIS(
             cache["aim_rules"],
             in_specs=(theta_in_spec, btime_in_spec),
             out_specs=(aim_turn_out_spec, cache["fire_out_spec"]),
@@ -798,7 +683,7 @@ class DionController(KesslerController):
             ),
         )
 
-        self._evasion_fis = _FastMamdaniFIS(
+        self._evasion_fis = FastMamdaniFIS(
             cache["evasion_rules"],
             in_specs=(cache["threat_in_spec"], lon_in_spec, lat_in_spec),
             out_specs=(ev_turn_out_spec, thrust_out_spec),
@@ -807,12 +692,231 @@ class DionController(KesslerController):
         # --- 4. Mine Deployment FIS (Child of Threat FIS, shared immutable instance) ---
         self._mine_fis = cache["mine_fis"]
 
+        # --- 5. Enemy Awareness
+        enemy_trap_univ = cache["enemy_trap_univ"]
+        close_d = _clamp(self.enemy_mine_close_d, 30.0, 350.0)
+        mid_d = _clamp(self.enemy_mine_mid_d, close_d + 30.0, 440.0)
+
+        enemy_trap_spec = _make_input_spec(
+            enemy_trap_univ,
+            (
+                _trapmf(enemy_trap_univ, 0.0, 0.0, close_d * 0.6, close_d),
+                _safe_trimf(enemy_trap_univ, [close_d * 0.6, close_d, mid_d]),
+                _trapmf(enemy_trap_univ, close_d, mid_d, 450.0, 450.0),
+            ),
+        )
+
+        self._pvp_mine_fis = FastMamdaniFIS(
+            cache["pvp_mine_rules"],
+            in_specs=(enemy_trap_spec, cache["threat_in_spec"]),
+            out_specs=(cache["pvp_mine_out_spec"],),
+        )
+
+    def _reset_pvp_trackers(self) -> None:
+        self._last_sim_time: float = -1.0
+        self._prev_mines_remaining: Optional[int] = None
+        self._pending_mine_drop: Optional[Tuple[float, float, float]] = None
+        self._owned_mines: List[Dict[str, Any]] = []
+        self._recent_detonations: List[Dict[str, float]] = []
+        self._prev_enemy_state: Dict[Any, Tuple[int, bool, float, float, float]] = {}
+
+        # Read by GA trainer after scenario finishes
+        self.confirmed_mine_kills: int = 0
+        self.mine_proximity_score: float = 0.0
+
+        # Per-tick FIS & steering inputs
+        self.has_live_enemy: bool = False
+        self.enemy_trap_dist: float = 450.0
+        self.enemy_stalk_vec = np.zeros(2, dtype=float)
+
+    def compute_enemy_awareness(
+        self, ship_state, game_state
+    ) -> Tuple[float, np.ndarray, np.ndarray]:
+        """
+        Computes enemy trap geometry, standoff repulsion, and mine-kill attribution.
+        Returns (enemy_trap_dist, enemy_stalk_vec, enemy_repel_vec).
+        """
+        sim_time = float(getattr(game_state, "time", 0.0))
+        if sim_time < self._last_sim_time:
+            self._reset_pvp_trackers()
+        self._last_sim_time = sim_time
+
+        W, H = game_state.map_size
+        half_W, half_H = W * 0.5, H * 0.5
+        ship_x, ship_y = float(self.ship_pos[0]), float(self.ship_pos[1])
+        my_id = getattr(ship_state, "id", None)
+        my_team = getattr(ship_state, "team", None)
+
+        # 1. Confirm whether last tick's drop_mine command actually spawned a mine
+        curr_mines_rem = int(getattr(ship_state, "mines_remaining", 0))
+        if (
+            self._pending_mine_drop is not None
+            and self._prev_mines_remaining is not None
+            and curr_mines_rem < self._prev_mines_remaining
+        ):
+            mx, my, drop_t = self._pending_mine_drop
+            self._owned_mines.append(
+                {"x": mx, "y": my, "drop_time": drop_t, "seen": False, "blast_radius": 150.0}
+            )
+        self._pending_mine_drop = None
+        self._prev_mines_remaining = curr_mines_rem
+
+        # 2. Detect detonations of our owned mines
+        active_mines = getattr(game_state, "mines", ())
+        still_active: List[Dict[str, Any]] = []
+        just_detonated: List[Dict[str, float]] = []
+
+        for om in self._owned_mines:
+            matched = False
+            for m in active_mines:
+                mdx = (m.position[0] - om["x"] + half_W) % W - half_W
+                mdy = (m.position[1] - om["y"] + half_H) % H - half_H
+                if mdx * mdx + mdy * mdy <= 36.0:
+                    matched = True
+                    om["seen"] = True
+                    om["blast_radius"] = float(getattr(m, "blast_radius", om["blast_radius"]))
+                    break
+
+            age = sim_time - om["drop_time"]
+            if matched:
+                still_active.append(om)
+            elif om["seen"] or age >= 2.75:
+                det = {"x": om["x"], "y": om["y"], "t": sim_time, "blast_radius": om["blast_radius"]}
+                just_detonated.append(det)
+                self._recent_detonations.append(det)
+            elif age < 0.25:
+                # Allow 1-tick spawn delay before matching
+                still_active.append(om)
+
+        self._owned_mines = still_active
+        self._recent_detonations = [
+            d for d in self._recent_detonations if (sim_time - d["t"]) <= 0.15
+        ]
+
+        # 3. Collect enemy ships and evaluate trap geometry + kill attribution
+        ships = getattr(game_state, "ships", ())
+        tau = _clamp(float(self.enemy_mine_lead_time), 0.0, 3.0)
+        buffer_r = max(float(self.enemy_ship_buffer), 20.0)
+        has_mine_ready = (
+            curr_mines_rem > 0 and float(getattr(ship_state, "mine_cooldown", 0.0)) <= 0.0
+        )
+
+        best_trap_dist = 450.0
+        stalk_x, stalk_y = 0.0, 0.0
+        repel_x, repel_y = 0.0, 0.0
+        live_enemies: List[Tuple[float, float]] = []
+        curr_enemy_state: Dict[Any, Tuple[int, bool, float, float, float]] = {}
+
+        for idx, other in enumerate(ships):
+            other_id = getattr(other, "id", None)
+            other_team = getattr(other, "team", None)
+            if my_team is not None and other_team is not None:
+                if other_team == my_team:
+                    continue
+            elif my_id is not None and other_id is not None:
+                if other_id == my_id:
+                    continue
+            else:
+                if (
+                    abs(other.position[0] - ship_x) < 1e-3
+                    and abs(other.position[1] - ship_y) < 1e-3
+                ):
+                    continue
+
+            key = other_id if other_id is not None else idx
+            ox, oy = float(other.position[0]), float(other.position[1])
+            ovx, ovy = float(other.velocity[0]), float(other.velocity[1])
+            orad = float(getattr(other, "radius", 20.0))
+            lives = int(getattr(other, "lives", 1))
+            alive = bool(getattr(other, "alive", lives > 0))
+            respawning = bool(getattr(other, "is_respawning", False))
+
+            curr_enemy_state[key] = (lives if alive else 0, respawning, ox, oy, orad)
+
+            # Check for life loss on an existing enemy ship
+            prev = self._prev_enemy_state.get(key)
+            if prev is not None:
+                prev_lives, prev_respawn, prev_x, prev_y, prev_rad = prev
+                lost_life = ((lives < prev_lives) or (not alive and prev_lives > 0)) or (
+                    respawning and not prev_respawn
+                )
+                if lost_life and self._was_killed_by_our_mine(prev_x, prev_y, prev_rad, W, H):
+                    self.confirmed_mine_kills += 1
+
+            if not alive or lives <= 0 or respawning:
+                continue
+
+            live_enemies.append((ox, oy))
+
+            # Predicted trap displacement at t = tau
+            pred_x = (ox + ovx * tau) % W
+            pred_y = (oy + ovy * tau) % H
+            pdx = (pred_x - ship_x + half_W) % W - half_W
+            pdy = (pred_y - ship_y + half_H) % H - half_H
+            pred_dist = math.hypot(pdx, pdy)
+
+            if pred_dist < best_trap_dist:
+                best_trap_dist = pred_dist
+                if pred_dist > 1e-3:
+                    stalk_x = pdx / pred_dist
+                    stalk_y = pdy / pred_dist
+
+            # Mild standoff repulsion when we cannot mine (avoids getting mined ourselves)
+            if not has_mine_ready:
+                cdx = (ox - ship_x + half_W) % W - half_W
+                cdy = (oy - ship_y + half_H) % H - half_H
+                curr_dist = math.hypot(cdx, cdy)
+                if 1e-3 < curr_dist < buffer_r:
+                    push = (buffer_r - curr_dist) / buffer_r
+                    repel_x -= (cdx / curr_dist) * push * 0.08
+                    repel_y -= (cdy / curr_dist) * push * 0.08
+
+        # Also catch final-life deaths if Kessler removes the dead ship from game_state.ships
+        for key, prev in self._prev_enemy_state.items():
+            if key not in curr_enemy_state:
+                prev_lives, _, prev_x, prev_y, prev_rad = prev
+                if prev_lives > 0 and self._was_killed_by_our_mine(prev_x, prev_y, prev_rad, W, H):
+                    self.confirmed_mine_kills += 1
+
+        self._prev_enemy_state = curr_enemy_state
+
+        # Dense shaping: reward detonations that happen close to a live enemy
+        for det in just_detonated:
+            if not live_enemies:
+                continue
+            min_det_d = min(
+                math.hypot(
+                    (ex - det["x"] + half_W) % W - half_W,
+                    (ey - det["y"] + half_H) % H - half_H,
+                )
+                for ex, ey in live_enemies
+            )
+            if min_det_d < 320.0:
+                self.mine_proximity_score += max(0.0, 1.0 - min_det_d / 320.0)
+
+        self.has_live_enemy = bool(live_enemies)
+        self.enemy_trap_dist = best_trap_dist
+        self.enemy_stalk_vec = np.array([stalk_x, stalk_y], dtype=float)
+        return best_trap_dist, self.enemy_stalk_vec, np.array([repel_x, repel_y], dtype=float)
+
+    def _was_killed_by_our_mine(
+        self, ex: float, ey: float, enemy_radius: float, W: float, H: float
+    ) -> bool:
+        half_W, half_H = W * 0.5, H * 0.5
+        for det in self._recent_detonations:
+            dx = (ex - det["x"] + half_W) % W - half_W
+            dy = (ey - det["y"] + half_H) % H - half_H
+            # Blast radius + ship radius + 1-tick motion tolerance
+            hit_r = det["blast_radius"] + enemy_radius + 35.0
+            if dx * dx + dy * dy <= hit_r * hit_r:
+                return True
+        return False
+
     def evaluate_fis_tree(self) -> Tuple[float, bool, float, float, bool, float]:
         """
-        Cascades the 4-node FIS tree:
-          Threat FIS -> (Evasion FIS, Mine FIS), alongside Aim FIS.
+        Cascades the 5-node FIS tree:
+          Threat FIS -> (Evasion FIS, Mine FIS, PvP Mine FIS), alongside Aim FIS.
         """
-        # 1. Upstream Threat FIS
         (threat_raw,) = self._threat_fis.compute(
             (
                 _clamp(self.min_d_cpa, self._d_min, self._d_max),
@@ -821,7 +925,6 @@ class DionController(KesslerController):
         )
         threat_level = _clamp(threat_raw, 0.0, 1.0)
 
-        # 2. Aim FIS
         aim_turn, fire_val = self._aim_fis.compute(
             (
                 _clamp(self.theta_delta, -math.pi, math.pi),
@@ -830,7 +933,6 @@ class DionController(KesslerController):
         )
         fire_cmd = fire_val >= 0.5
 
-        # 3. Downstream Evasion FIS
         evade_turn, thrust_cmd = self._evasion_fis.compute(
             (
                 threat_level,
@@ -839,14 +941,25 @@ class DionController(KesslerController):
             )
         )
 
-        # 4. Downstream Mine FIS
         (mine_val,) = self._mine_fis.compute(
             (
                 threat_level,
                 _clamp(float(self.nearby_asteroids), 0.0, 8.0),
             )
         )
-        mine_cmd = mine_val >= 0.5
+
+        (pvp_mine_val,) = self._pvp_mine_fis.compute(
+            (
+                _clamp(self.enemy_trap_dist, 0.0, 450.0),
+                threat_level,
+            )
+        )
+
+        mine_cmd = (mine_val >= 0.5) or (pvp_mine_val >= 0.5)
+
+        self._ast_mine_cmd = mine_val >= 0.5
+        self._pvp_mine_cmd = pvp_mine_val >= 0.5
+        mine_cmd = self._ast_mine_cmd or self._pvp_mine_cmd
 
         return aim_turn, fire_cmd, evade_turn, thrust_cmd, mine_cmd, threat_level
 
@@ -1325,6 +1438,10 @@ class DionController(KesslerController):
         min_d_cpa, min_t_cpa, repel_vec, forward_vec, left_vec = self.compute_avoidance_inputs(
             ship_state, game_state
         )
+        _, enemy_stalk_vec, enemy_repel_vec = self.compute_enemy_awareness(
+            ship_state, game_state
+        )
+        repel_vec = repel_vec + enemy_repel_vec
 
         has_obstacles = bool(game_state.asteroids) or bool(getattr(game_state, "mines", ()))
         self.min_d_cpa = min_d_cpa if has_obstacles else self._d_max
@@ -1332,12 +1449,7 @@ class DionController(KesslerController):
 
         rx, ry = float(repel_vec[0]), float(repel_vec[1])
         repel_norm = math.hypot(rx, ry)
-        if repel_norm > 1e-6:
-            ex = rx / repel_norm
-            ey = ry / repel_norm
-        else:
-            ex = 0.0
-            ey = 0.0
+        ex, ey = (rx / repel_norm, ry / repel_norm) if repel_norm > 1e-6 else (0.0, 0.0)
 
         fx, fy = float(forward_vec[0]), float(forward_vec[1])
         lx, ly = float(left_vec[0]), float(left_vec[1])
@@ -1346,8 +1458,6 @@ class DionController(KesslerController):
 
         self.bullet_time, self.theta_delta = self.compute_aim_intercept(ship_state, game_state)
 
-        # Nearest-axis lateral escape: align nose (forward thrust) OR tail (reverse thrust),
-        # cutting max evasion rotation from 180 deg down to 90 deg.
         if self.longitudinal_escape > 0.05:
             self.lateral_escape = raw_lat
         elif self.longitudinal_escape < -0.05:
@@ -1364,7 +1474,6 @@ class DionController(KesslerController):
             self.threat_level,
         ) = self.evaluate_fis_tree()
 
-        # Deadzone the Low-threat centroid floor (preserves saturation at threat_level == 0.80)
         blend_floor = _clamp(self.evade_blend_floor, 0.0, 0.70)
         evasion_blend = _clamp(
             (self.threat_level - blend_floor) / max(0.80 - blend_floor, 0.10),
@@ -1372,7 +1481,6 @@ class DionController(KesslerController):
             1.0,
         )
 
-        # Decoupled turn arbitration (preserves saturation at |raw_lat| == 0.80, blend == 0.75)
         lat_floor = _clamp(self.lat_turn_floor, 0.0, 0.70)
         lateral_turn_need = _clamp(
             (abs(raw_lat) - lat_floor) / max(0.80 - lat_floor, 0.10),
@@ -1386,10 +1494,9 @@ class DionController(KesslerController):
                 0.0,
                 1.0,
             )
-            * lateral_turn_need
+            * lateral_turn_need 
         )
 
-        # Compensate for Mamdani centroid ceilings so both aim and evade hit full ±180 deg/s
         scaled_aim_turn = self.aim_turn_rate * self._aim_turn_scale
         scaled_evade_turn = self.evade_turn_rate * 1.5
         blended_turn_rate = (
@@ -1399,16 +1506,35 @@ class DionController(KesslerController):
         turn_lo, turn_hi = ship_state.turn_rate_range
         self.turn_rate = _clamp(blended_turn_rate, turn_lo, turn_hi)
 
-        # Apply evasion thrust immediately (even while aiming/shooting)
+        # Thrust: evasion > low-threat enemy stalking (along current nose/tail axis) > braking
+        thrust_lo, thrust_hi = ship_state.thrust_range
         active_thrust = (thrust_cmd * 1.2) if (evasion_blend > 0.0 and repel_norm > 1e-6) else 0.0
         svx, svy = float(self.ship_vel[0]), float(self.ship_vel[1])
         forward_speed = svx * fx + svy * fy
+
+        has_mine_ready = (
+            ship_state.mines_remaining > 0 and ship_state.mine_cooldown <= 0.0
+        )
+        enemy_repel_norm = math.hypot(float(enemy_repel_vec[0]), float(enemy_repel_vec[1]))
+        enemy_repel_thrust = 0.0
+        if enemy_repel_norm > 1e-6:
+            er_long = (float(enemy_repel_vec[0]) * fx + float(enemy_repel_vec[1]) * fy) / enemy_repel_norm
+            enemy_repel_thrust = (1.0 - evasion_blend) * er_long * thrust_hi
+
+        stalk_thrust = 0.0
+        if (
+            self.has_live_enemy
+            and has_mine_ready
+            and enemy_repel_norm <= 1e-6
+            and self.enemy_trap_dist > 0.7 * self.enemy_mine_close_d
+        ):
+            stalk_long = float(enemy_stalk_vec[0]) * fx + float(enemy_stalk_vec[1]) * fy
+            stalk_thrust = (1.0 - evasion_blend) * self.enemy_stalk_weight * stalk_long * thrust_hi
+
         braking_gain = max(self.braking_gain, 0.0)
         braking_thrust = -braking_gain * forward_speed * (1.0 - evasion_blend)
-        thrust_lo, thrust_hi = ship_state.thrust_range
-        self.thrust = _clamp(active_thrust + braking_thrust, thrust_lo, thrust_hi)
+        self.thrust = _clamp(active_thrust + stalk_thrust + braking_thrust, thrust_lo, thrust_hi)
 
-        # Fire on primary target OR opportunistically on any rock crossing our sights while turning/dodging
         opportunistic = (
             self.has_opportunistic_shot(game_state, forward_vec)
             if (not fire_cmd and ship_state.can_fire)
@@ -1419,12 +1545,22 @@ class DionController(KesslerController):
         )
 
         ship_speed = math.hypot(svx, svy)
+
+        can_drop_mine = ship_state.mine_cooldown <= 0.0 and ship_state.mines_remaining > 0
+
         self.drop_mine = bool(
-            mine_cmd
-            and ship_speed >= 50.0
-            and ship_state.mine_cooldown <= 0.0
-            and ship_state.mines_remaining > 0
+            can_drop_mine
+            and (
+                (self._ast_mine_cmd and ship_speed >= 50.0)
+                or self._pvp_mine_cmd
+            )
         )
+        if self.drop_mine:
+            self._pending_mine_drop = (
+                float(self.ship_pos[0]),
+                float(self.ship_pos[1]),
+                float(getattr(game_state, "time", 0.0)),
+            )
 
         return self.thrust, self.turn_rate, self.fire, self.drop_mine
 

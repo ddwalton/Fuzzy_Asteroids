@@ -80,3 +80,20 @@ def build_mine_fis_rules(threat_var, nearby_var, mine_out):
         ctrl.Rule(nearby_var["SOME"] & (threat_var["M"] | threat_var["L"]), mine_out["N"]),
         ctrl.Rule(nearby_var["FEW"], mine_out["N"]),
     )
+
+
+def build_pvp_mine_fis_rules(enemy_dist_var, threat_var, pvp_mine_out):
+    """
+    Node 5 (Child of Threat FIS): Deploys an offensive mine when a live enemy's
+    predicted intercept point is Near (N) and local collision threat is L or M.
+    Holds under H threat to avoid self-trapping (Node 4 still handles defensive
+    asteroid mines), and uses a Mid (M) consequent at Medium distance / Low threat
+    so the GA can smoothly tune the drop threshold via enemy_mine_close_d/mid_d.
+    """
+    return (
+        ctrl.Rule(enemy_dist_var["N"] & (threat_var["L"] | threat_var["M"]), pvp_mine_out["Y"]),
+        ctrl.Rule(enemy_dist_var["N"] & threat_var["H"], pvp_mine_out["N"]),
+        ctrl.Rule(enemy_dist_var["M"] & threat_var["L"], pvp_mine_out["M"]),
+        ctrl.Rule(enemy_dist_var["M"] & (threat_var["M"] | threat_var["H"]), pvp_mine_out["N"]),
+        ctrl.Rule(enemy_dist_var["F"], pvp_mine_out["N"]),
+    )
