@@ -355,8 +355,8 @@ class DionController(KesslerController):
         if closest_asteroid is None:
             min_dist = float("inf")
             for a in game_state.asteroids:
-                dx = (a.position[0] - ship_pos_x + W / 2.0) % W - W / 2.0
-                dy = (a.position[1] - ship_pos_y + H / 2.0) % H - H / 2.0
+                dx = a.position[0] - ship_pos_x #+ W / 2.0) % W - W / 2.0
+                dy = a.position[1] - ship_pos_y #+ H / 2.0) % H - H / 2.0
                 curr_dist = math.hypot(dx, dy)
                 if curr_dist < min_dist:
                     min_dist = curr_dist
