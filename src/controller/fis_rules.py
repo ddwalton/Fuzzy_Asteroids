@@ -5,13 +5,14 @@ from skfuzzy import control as ctrl
 def build_threat_fis_rules(d_var, t_var, threat_out):
     """
     Node 1 (Root): Evaluates overall collision threat in [0, 1] from minimum CPA
-    clearance (N, M, F) and time to closest approach (S, M, L).
+    clearance (N, M, F) and time to closest approach / entry (S, M, L).
+    Reserves H strictly for near/colliding clearances (N).
     """
     return (
         ctrl.Rule(d_var["N"] & t_var["S"], threat_out["H"]),
         ctrl.Rule(d_var["N"] & t_var["M"], threat_out["H"]),
         ctrl.Rule(d_var["N"] & t_var["L"], threat_out["M"]),
-        ctrl.Rule(d_var["M"] & t_var["S"], threat_out["H"]),
+        ctrl.Rule(d_var["M"] & t_var["S"], threat_out["M"]),
         ctrl.Rule(d_var["M"] & t_var["M"], threat_out["M"]),
         ctrl.Rule(d_var["M"] & t_var["L"], threat_out["L"]),
         ctrl.Rule(d_var["F"], threat_out["L"]),
@@ -21,40 +22,51 @@ def build_threat_fis_rules(d_var, t_var, threat_out):
 def build_aim_fis_rules(theta_var, btime_var, turn_out, fire_out):
     """
     Node 2 (Independent Leaf): 5-set heading tracking (NL, NS, Z, PS, PL)
-    and 2-set intercept time firing gate (S, L).
+    decoupled from the firing gate so mid-range bullet_time never attenuates
+    turn_out["Z"]. Only fires within the Z cone and short intercept window (S);
+    off-axis opportunistic shots are handled analytically in the controller.
     """
     return (
-        ctrl.Rule(theta_var["NL"], (turn_out["NL"], fire_out["N"])),
-        ctrl.Rule(theta_var["NS"], (turn_out["NS"], fire_out["N"])),
-        ctrl.Rule(theta_var["Z"] & btime_var["S"], (turn_out["Z"], fire_out["Y"])),
-        ctrl.Rule(theta_var["Z"] & btime_var["L"], (turn_out["Z"], fire_out["N"])),
-        ctrl.Rule(theta_var["PS"], (turn_out["PS"], fire_out["N"])),
-        ctrl.Rule(theta_var["PL"], (turn_out["PL"], fire_out["N"])),
+        # Heading tracking (independent of intercept time)
+        ctrl.Rule(theta_var["NL"], turn_out["NL"]),
+        ctrl.Rule(theta_var["NS"], turn_out["NS"]),
+        ctrl.Rule(theta_var["Z"], turn_out["Z"]),
+        ctrl.Rule(theta_var["PS"], turn_out["PS"]),
+        ctrl.Rule(theta_var["PL"], turn_out["PL"]),
+
+        # Firing gate (tightened to Z & S so aim_zero_width actively tunes accuracy)
+        ctrl.Rule(theta_var["Z"] & btime_var["S"], fire_out["Y"]),
+        ctrl.Rule(theta_var["Z"] & btime_var["L"], fire_out["N"]),
+        ctrl.Rule(
+            theta_var["NL"] | theta_var["NS"] | theta_var["PS"] | theta_var["PL"],
+            fire_out["N"],
+        ),
     )
 
 
 def build_evasion_fis_rules(threat_var, lon_var, lat_var, turn_out, thrust_out):
     """
-    Node 3 (Child of Threat FIS): Steers laterally under M/H threat,
-    applies moderate thrust under M threat, and fires strong thrust under H threat.
+    Node 3 (Child of Threat FIS): Steers laterally toward the nearest escape axis
+    under M/H threat, applies moderate thrust under M threat, and full thrust
+    under H threat while holding neutral thrust when perpendicular (lon == Z).
     """
     return (
         # Low threat: coast with zero evasive steering or thrust
         ctrl.Rule(threat_var["L"], (turn_out["Z"], thrust_out["Z"])),
 
-        # Medium/High threat: steer along lateral escape
+        # Medium/High threat: steer along nearest-axis lateral escape
         ctrl.Rule((threat_var["M"] | threat_var["H"]) & lat_var["N"], turn_out["N"]),
         ctrl.Rule((threat_var["M"] | threat_var["H"]) & lat_var["Z"], turn_out["Z"]),
         ctrl.Rule((threat_var["M"] | threat_var["H"]) & lat_var["P"], turn_out["P"]),
 
-        # Moderate threat: gentle longitudinal thrust to start clearing early
+        # Moderate threat: gentle longitudinal thrust to clear early
         ctrl.Rule(threat_var["M"] & lon_var["N"], thrust_out["NS"]),
         ctrl.Rule(threat_var["M"] & lon_var["Z"], thrust_out["Z"]),
         ctrl.Rule(threat_var["M"] & lon_var["P"], thrust_out["PS"]),
 
-        # High threat: full longitudinal thrust (and forward arc thrust if dead-on)
+        # High threat: full longitudinal thrust once aligned; hold Z at ~90 deg
         ctrl.Rule(threat_var["H"] & lon_var["N"], thrust_out["NL"]),
-        ctrl.Rule(threat_var["H"] & lon_var["Z"], thrust_out["PS"]),
+        ctrl.Rule(threat_var["H"] & lon_var["Z"], thrust_out["Z"]),
         ctrl.Rule(threat_var["H"] & lon_var["P"], thrust_out["PL"]),
     )
 

@@ -99,11 +99,11 @@ class DionController(KesslerController):
 
     def __init__(self, chromosome: Optional[Sequence[float]] = None):
         self.ga_params = self._unpack_chromosome(chromosome)
-        self.max_lookahead = self.ga_params["max_lookahead"]
+        self.max_lookahead = max(self.ga_params["max_lookahead"], 0.5)
         self.cpa_dist_threshold = self.ga_params["cpa_dist_threshold"]
         self.cpa_time_threshold = self.ga_params["cpa_time_threshold"]
-        self.clearance_damping = self.ga_params["clearance_damping"]
-        self.time_damping = self.ga_params["time_damping"]
+        self.clearance_damping = max(self.ga_params["clearance_damping"], 1e-3)
+        self.time_damping = max(self.ga_params["time_damping"], 1e-3)
         self.threat_target_weight = self.ga_params["threat_target_weight"]
         self.aim_zero_width = self.ga_params["aim_zero_width"]
         self.aim_small_peak = self.ga_params["aim_small_peak"]
@@ -172,12 +172,13 @@ class DionController(KesslerController):
         mid_peak = max(self.evade_mid_d_peak, close_max + 5.0)
         far_peak = max(mid_peak * 1.6, mid_peak + 40.0)
         self._d_max = far_peak * 1.5
+        self._d_min = -120.0
 
-        soon_max = max(self.evade_soon_t_max, 0.1)
+        soon_max = max(self.evade_soon_t_max, 0.2)
         later_peak = max(self.evade_later_t_peak, soon_max + 0.2)
-        self._t_max = max(later_peak * 1.6, self.max_lookahead)
+        self._t_max = max(self.max_lookahead, later_peak * 1.5, later_peak + 0.5)
 
-        d_univ = np.linspace(-close_max, self._d_max, 81)
+        d_univ = np.linspace(self._d_min, self._d_max, 121)
         t_univ = np.linspace(0.0, self._t_max, 61)
         threat_univ = np.linspace(0.0, 1.0, 41)
 
@@ -185,11 +186,13 @@ class DionController(KesslerController):
         t_var = ctrl.Antecedent(t_univ, "min_t_cpa")
         threat_out = ctrl.Consequent(threat_univ, "threat_level")
 
-        d_var["N"] = self._safe_trimf(d_univ, [-close_max, -close_max, close_max])
-        d_var["M"] = self._safe_trimf(d_univ, [close_max * 0.5, mid_peak, far_peak])
-        d_var["F"] = self._safe_trimf(d_univ, [mid_peak, far_peak, self._d_max])
+        # Trapezoidal shoulder: all collision courses (d_cpa <= 0) get full 1.0 membership
+        d_var["N"] = fuzz.trapmf(d_univ, [self._d_min, self._d_min, 0.0, close_max])
+        d_var["M"] = self._safe_trimf(d_univ, [close_max * 0.3, mid_peak, self._d_max])
+        d_var["F"] = self._safe_trimf(d_univ, [mid_peak, self._d_max, self._d_max])
 
-        t_var["S"] = self._safe_trimf(t_univ, [0.0, 0.0, soon_max])
+        # Trapezoidal shoulder: imminent impacts (< 45% of soon_max) get full 1.0 urgency
+        t_var["S"] = fuzz.trapmf(t_univ, [0.0, 0.0, soon_max * 0.45, soon_max])
         t_var["M"] = self._safe_trimf(t_univ, [soon_max * 0.5, later_peak, self._t_max])
         t_var["L"] = self._safe_trimf(t_univ, [later_peak, self._t_max, self._t_max])
 
@@ -205,6 +208,7 @@ class DionController(KesslerController):
         z_half = max(self.aim_zero_width, 0.05)
         s_peak = max(self.aim_small_peak, z_half + 0.05)
         outer = max(self.aim_large_peak + 0.4, math.pi)
+        l_peak = min(max(self.aim_large_peak, s_peak + 0.1), outer - 0.05)
 
         theta_univ = np.linspace(-outer, outer, 121)
         btime_univ = np.linspace(0.0, 4.0, 41)
@@ -216,11 +220,11 @@ class DionController(KesslerController):
         aim_turn_out = ctrl.Consequent(turn_univ, "aim_turn_rate")
         fire_out = ctrl.Consequent(fire_univ, "fire")
 
-        theta_var["NL"] = self._safe_trimf(theta_univ, [-outer, -outer, -s_peak])
-        theta_var["NS"] = self._safe_trimf(theta_univ, [-outer, -s_peak, 0.0])
+        theta_var["NL"] = fuzz.trapmf(theta_univ, [-outer, -outer, -l_peak, -s_peak])
+        theta_var["NS"] = self._safe_trimf(theta_univ, [-l_peak, -s_peak, 0.0])
         theta_var["Z"] = self._safe_trimf(theta_univ, [-z_half, 0.0, z_half])
-        theta_var["PS"] = self._safe_trimf(theta_univ, [0.0, s_peak, outer])
-        theta_var["PL"] = self._safe_trimf(theta_univ, [s_peak, outer, outer])
+        theta_var["PS"] = self._safe_trimf(theta_univ, [0.0, s_peak, l_peak])
+        theta_var["PL"] = fuzz.trapmf(theta_univ, [s_peak, l_peak, outer, outer])
 
         btime_var["S"] = self._safe_trimf(btime_univ, [0.0, 0.0, 1.5])
         btime_var["L"] = self._safe_trimf(btime_univ, [1.0, 4.0, 4.0])
@@ -244,8 +248,8 @@ class DionController(KesslerController):
         self._lat_outer = 1.0
 
         threat_in_ev = ctrl.Antecedent(threat_univ, "threat_level")
-        lon_univ = np.linspace(-1.0, 1.0, 41)
-        lat_univ = np.linspace(-1.0, 1.0, 41)
+        lon_univ = np.linspace(-1.0, 1.0, 101)
+        lat_univ = np.linspace(-1.0, 1.0, 101)
         thrust_univ = np.linspace(-480.0, 480.0, 61)
 
         lon_var = ctrl.Antecedent(lon_univ, "longitudinal_escape")
@@ -260,9 +264,10 @@ class DionController(KesslerController):
         lon_var["Z"] = self._safe_trimf(lon_univ, [-0.15, 0.0, 0.15])
         lon_var["P"] = self._safe_trimf(lon_univ, [0.0, 1.0, 1.0])
 
-        lat_var["N"] = self._safe_trimf(lat_univ, [-1.0, -lat_peak, 0.0])
+        # Trapezoidal shoulders prevent membership dropping to 0 at lateral_escape = +/-1.0
+        lat_var["N"] = fuzz.trapmf(lat_univ, [-1.0, -1.0, -lat_peak, 0.0])
         lat_var["Z"] = self._safe_trimf(lat_univ, [-deadband, 0.0, deadband])
-        lat_var["P"] = self._safe_trimf(lat_univ, [0.0, lat_peak, 1.0])
+        lat_var["P"] = fuzz.trapmf(lat_univ, [0.0, lat_peak, 1.0, 1.0])
 
         ev_turn_out["N"] = self._safe_trimf(turn_univ, [-180.0, -180.0, 0.0])
         ev_turn_out["Z"] = self._safe_trimf(turn_univ, [-20.0, 0.0, 20.0])
@@ -300,14 +305,14 @@ class DionController(KesslerController):
             ctrl.ControlSystem(build_mine_fis_rules(threat_in_mine, nearby_var, mine_out))
         )
 
-    def evaluate_fis_tree(self) -> Tuple[float, bool, float, float, bool]:
+    def evaluate_fis_tree(self) -> Tuple[float, bool, float, float, bool, float]:
         """
         Cascades the 4-node FIS tree:
           Threat FIS -> (Evasion FIS, Mine FIS), alongside Aim FIS.
         """
         # 1. Upstream Threat FIS
         self._threat_sim.input["min_d_cpa"] = float(
-            np.clip(self.min_d_cpa, -self.evade_close_d_max, self._d_max)
+            np.clip(self.min_d_cpa, self._d_min, self._d_max)
         )
         self._threat_sim.input["min_t_cpa"] = float(
             np.clip(self.min_t_cpa, 0.0, self._t_max)
@@ -340,8 +345,9 @@ class DionController(KesslerController):
 
     def compute_aim_intercept(self, ship_state, game_state, bullet_speed: float = 800.0):
         if not game_state.asteroids:
-            return 0.0, 0.0
+            return 4.0, 0.0
 
+        W, H = game_state.map_size
         ship_pos_x, ship_pos_y = self.ship_pos
         closest_asteroid = self.closest_asteroid
         min_dist = self.target_dist
@@ -349,11 +355,13 @@ class DionController(KesslerController):
         if closest_asteroid is None:
             min_dist = float("inf")
             for a in game_state.asteroids:
-                curr_dist = math.hypot(ship_pos_x - a.position[0], ship_pos_y - a.position[1])
+                dx = (a.position[0] - ship_pos_x + W / 2.0) % W - W / 2.0
+                dy = (a.position[1] - ship_pos_y + H / 2.0) % H - H / 2.0
+                curr_dist = math.hypot(dx, dy)
                 if curr_dist < min_dist:
                     min_dist = curr_dist
                     closest_asteroid = a
-                    self.target_r0 = np.array([a.position[0] - ship_pos_x, a.position[1] - ship_pos_y])
+                    self.target_r0 = np.array([dx, dy], dtype=float)
             self.closest_asteroid = closest_asteroid
             self.target_dist = min_dist
 
@@ -368,7 +376,10 @@ class DionController(KesslerController):
         targ_det = b_term ** 2 - (2.0 * denom * (min_dist ** 2))
 
         if targ_det < 0.0 or abs(denom) < 1e-6:
-            return 0.0, 0.0
+            # Fallback: aim directly at wrapped offset instead of returning (0, 0)
+            my_theta1 = math.atan2(self.target_r0[1], self.target_r0[0])
+            theta_delta = (my_theta1 - self.heading_rad + math.pi) % (2.0 * math.pi) - math.pi
+            return min(min_dist / bullet_speed, 4.0), theta_delta
 
         sqrt_det = math.sqrt(targ_det)
         intrcpt1 = (b_term + sqrt_det) / denom
@@ -379,48 +390,176 @@ class DionController(KesslerController):
         else:
             bullet_time = intrcpt1 if intrcpt1 >= 0.0 else intrcpt2
 
-        intrcpt_x = closest_asteroid.position[0] + closest_asteroid.velocity[0] * (bullet_time + 1.0 / 30.0)
-        intrcpt_y = closest_asteroid.position[1] + closest_asteroid.velocity[1] * (bullet_time + 1.0 / 30.0)
+        if bullet_time < 0.0:
+            bullet_time = min_dist / bullet_speed
 
-        my_theta1 = math.atan2(intrcpt_y - ship_pos_y, intrcpt_x - ship_pos_x)
+        # Use wrapped relative vector target_r0 and account for 1-frame ship/asteroid motion
+        dt = 1.0 / 30.0
+        rel_intrcpt_x = (
+            self.target_r0[0]
+            + closest_asteroid.velocity[0] * (bullet_time + dt)
+            - self.ship_vel[0] * dt
+        )
+        rel_intrcpt_y = (
+            self.target_r0[1]
+            + closest_asteroid.velocity[1] * (bullet_time + dt)
+            - self.ship_vel[1] * dt
+        )
+
+        my_theta1 = math.atan2(rel_intrcpt_y, rel_intrcpt_x)
         theta_delta = (my_theta1 - self.heading_rad + math.pi) % (2.0 * math.pi) - math.pi
 
         return bullet_time, theta_delta
 
-    def compute_cpa(self, ship, asteroid, map_size, max_lookahead=None) -> Tuple[float, float, np.ndarray, np.ndarray]:
+    def has_opportunistic_shot(
+        self,
+        game_state,
+        forward_vec: np.ndarray,
+        bullet_speed: float = 800.0,
+        max_time: float = 1.2,
+    ) -> bool:
+        """True if firing along current heading will hit any asteroid within max_time."""
+        if not game_state.asteroids:
+            return False
+
+        W, H = game_state.map_size
+        v_bullet = forward_vec * bullet_speed
+        dt = 1.0 / 30.0
+
+        for ast in game_state.asteroids:
+            # can't shoot by wrapping-around
+            dx = ast.position[0] - self.ship_pos[0] #+ W / 2.0) % W - W / 2.0
+            dy = ast.position[1] - self.ship_pos[1] #+ H / 2.0) % H - H / 2.0
+            v_ast = np.array(ast.velocity, dtype=float)
+            # Account for 1-frame spawn delay
+            r0 = np.array([dx, dy], dtype=float) + (v_ast - self.ship_vel) * dt
+            v_rel = v_ast - v_bullet
+            v_rel_sq = float(np.dot(v_rel, v_rel))
+            if v_rel_sq < 1e-6:
+                continue
+
+            t_hit = -float(np.dot(r0, v_rel)) / v_rel_sq
+            if 0.0 <= t_hit <= max_time:
+                miss_dist = float(np.linalg.norm(r0 + v_rel * t_hit))
+                if miss_dist <= ast.radius * 0.85:
+                    return True
+        return False
+
+    def compute_cpa(
+        self, ship, asteroid, map_size, max_lookahead=None
+    ) -> Tuple[float, float, np.ndarray, np.ndarray, np.ndarray, float]:
+        """
+        Computes radius-aware threat kinematics.
+        Returns (t_threat, d_cpa, r0, closest_offset, v_rel, safety_radius).
+        When on a collision course, t_threat is exact Time-to-Impact with the
+        safety envelope rather than center-to-center t_cpa.
+        """
         if max_lookahead is None:
             max_lookahead = self.max_lookahead
 
         W, H = map_size
-        dx = (asteroid.position[0] - self.ship_pos[0] + W / 2) % W - W / 2
-        dy = (asteroid.position[1] - self.ship_pos[1] + H / 2) % H - H / 2
-        r0 = np.array([dx, dy])
+        dx = (asteroid.position[0] - self.ship_pos[0] + W / 2.0) % W - W / 2.0
+        dy = (asteroid.position[1] - self.ship_pos[1] + H / 2.0) % H - H / 2.0
+        r0 = np.array([dx, dy], dtype=float)
+        r0_sq = float(np.dot(r0, r0))
+        curr_dist = math.sqrt(r0_sq)
 
-        v_rel = np.array(asteroid.velocity) - self.ship_vel
-        v_rel_sq = np.dot(v_rel, v_rel)
+        v_rel = np.array(asteroid.velocity, dtype=float) - self.ship_vel
+        v_rel_sq = float(np.dot(v_rel, v_rel))
+        r_dot_v = float(np.dot(r0, v_rel))
+
+        # Scale margin slightly with asteroid radius so large rocks trigger earlier
+        safety_radius = float(ship.radius + asteroid.radius) + 0.15 * float(asteroid.radius) + 4.0
 
         if v_rel_sq < 1e-6:
-            t_cpa = 0.0
-        else:
-            t_cpa = np.clip(-np.dot(r0, v_rel) / v_rel_sq, 0.0, max_lookahead)
+            d_cpa = curr_dist - safety_radius
+            t_threat = 0.0 if d_cpa <= 0.0 else float("inf")
+            return t_threat, d_cpa, r0, r0, v_rel, safety_radius
 
+        t_cpa_raw = -r_dot_v / v_rel_sq
+        t_cpa = float(np.clip(t_cpa_raw, 0.0, max_lookahead))
         closest_offset = r0 + v_rel * t_cpa
-        d_cpa = np.linalg.norm(closest_offset) - (ship.radius + asteroid.radius)
+        dist_cpa = float(np.linalg.norm(closest_offset))
+        d_cpa = dist_cpa - safety_radius
 
-        return t_cpa, d_cpa, r0, closest_offset
+        # Already inside safety envelope (includes newly deployed mines)
+        if curr_dist <= safety_radius:
+            return 0.0, curr_dist - safety_radius, r0, closest_offset, v_rel, safety_radius
+
+        # Outside safety envelope and actively moving apart: not an imminent threat
+        if r_dot_v >= 0.0:
+            return float("inf"), d_cpa, r0, closest_offset, v_rel, safety_radius
+
+        # Closing: exact ray-circle entry time into safety_radius
+        c = r0_sq - safety_radius * safety_radius
+        disc = r_dot_v * r_dot_v - v_rel_sq * c
+        if disc >= 0.0:
+            t_entry = (-r_dot_v - math.sqrt(disc)) / v_rel_sq
+            if 0.0 <= t_entry <= max_lookahead:
+                closest_ray = r0 + v_rel * t_cpa_raw
+                d_perp = float(np.linalg.norm(closest_ray))
+                return float(t_entry), d_perp - safety_radius, r0, closest_ray, v_rel, safety_radius
+
+        return t_cpa, d_cpa, r0, closest_offset, v_rel, safety_radius
+
+    def _compute_escape_push(
+        self,
+        r0: np.ndarray,
+        closest_offset: np.ndarray,
+        v_rel: np.ndarray,
+        safety_radius: float,
+        forward_vec: np.ndarray,
+    ) -> np.ndarray:
+        """
+        Computes a unit repulsion direction. Forces a perpendicular sidestep for
+        closing near-head-on trajectories, while pushing radially outward when
+        already moving away (e.g., clearing a newly dropped mine).
+        """
+        v_norm = float(np.linalg.norm(v_rel))
+        off_norm = float(np.linalg.norm(closest_offset))
+        r_dot_v = float(np.dot(r0, v_rel))
+
+        # Only sidestep perpendicularly when actively closing near head-on
+        if r_dot_v < 0.0 and v_norm > 1e-3 and off_norm < 0.25 * safety_radius:
+            perp = np.array([-v_rel[1], v_rel[0]], dtype=float) / v_norm
+            if off_norm > 1e-3:
+                ref_vec = -closest_offset
+            elif float(np.linalg.norm(self.ship_vel)) > 10.0:
+                ref_vec = self.ship_vel
+            else:
+                ref_vec = forward_vec
+            return perp if float(np.dot(perp, ref_vec)) >= 0.0 else -perp
+
+        if off_norm > 1e-3:
+            return -closest_offset / off_norm
+
+        r_norm = float(np.linalg.norm(r0))
+        if r_norm > 1e-3:
+            return -r0 / r_norm
+
+        vel_norm = float(np.linalg.norm(self.ship_vel))
+        if vel_norm > 1e-3:
+            return self.ship_vel / vel_norm
+
+        return forward_vec.copy()
 
     def compute_avoidance_inputs(
         self, ship_state: Dict, game_state: Dict
     ) -> Tuple[float, float, np.ndarray, np.ndarray, np.ndarray]:
-        self.ship_pos = np.array(ship_state.position)
-        self.ship_vel = np.array(ship_state.velocity)
+        self.ship_pos = np.array(ship_state.position, dtype=float)
+        self.ship_vel = np.array(ship_state.velocity, dtype=float)
         self.heading_rad = math.radians(ship_state.heading)
         forward_vec = np.array([math.cos(self.heading_rad), math.sin(self.heading_rad)])
         left_vec = np.array([-math.sin(self.heading_rad), math.cos(self.heading_rad)])
 
         repel_vec = np.zeros(2)
         min_d_cpa = float("inf")
-        min_t_cpa = self.max_lookahead
+        min_t_cpa = float("inf")
+        max_threat_urgency = -1.0
+
+        # Ensure repel_vec covers the Threat FIS medium/high active region
+        repel_d_thresh = max(self.cpa_dist_threshold, self.evade_mid_d_peak)
+        repel_t_thresh = max(self.cpa_time_threshold, self.evade_later_t_peak)
 
         best_target = None
         best_target_dist = float("inf")
@@ -429,21 +568,29 @@ class DionController(KesslerController):
         nearby_asteroids = 0
 
         for ast in game_state.asteroids:
-            t_cpa, d_cpa, r0, closest_offset = self.compute_cpa(ship_state, ast, game_state.map_size)
+            t_threat, d_cpa, r0, closest_offset, v_rel, safety_radius = self.compute_cpa(
+                ship_state, ast, game_state.map_size
+            )
 
             curr_dist = float(np.linalg.norm(r0))
             if curr_dist <= self.mine_trigger_radius:
                 nearby_asteroids += 1
 
-            if d_cpa < min_d_cpa:
+            # Rank Threat FIS input by smooth combined urgency (clearance + TTI)
+            obs_urgency = 1.0 / ((max(d_cpa, 0.0) + 12.0) * (t_threat + 0.25))
+            if d_cpa <= 0.0:
+                obs_urgency *= 1.5
+            if obs_urgency > max_threat_urgency:
+                max_threat_urgency = obs_urgency
                 min_d_cpa = d_cpa
-                min_t_cpa = t_cpa
+                min_t_cpa = t_threat
 
-            threat_bonus = (
-                self.threat_target_weight / (t_cpa + self.time_damping)
-                if d_cpa < self.cpa_dist_threshold and t_cpa < self.cpa_time_threshold
-                else 0.0
-            )
+            # Target scoring: prioritize colliding/imminent incoming asteroids
+            threat_bonus = 0.0
+            if d_cpa < repel_d_thresh and t_threat < repel_t_thresh:
+                threat_bonus = self.threat_target_weight / (t_threat + self.time_damping)
+                if d_cpa <= 0.0:
+                    threat_bonus *= 1.5
             target_score = (1.0 / (curr_dist + 1.0)) + threat_bonus
             if target_score > best_target_score:
                 best_target_score = target_score
@@ -451,31 +598,39 @@ class DionController(KesslerController):
                 best_target_dist = curr_dist
                 best_target_r0 = r0
 
-            if d_cpa < self.cpa_dist_threshold and t_cpa < self.cpa_time_threshold:
-                push_dir = -closest_offset if np.linalg.norm(closest_offset) > 1e-3 else -r0
-                push_dir /= (np.linalg.norm(push_dir) + 1e-6)
-                threat_urgency = 1.0 / ((max(d_cpa, 0.0) + self.clearance_damping) * (t_cpa + self.time_damping))
-                repel_vec += push_dir * threat_urgency
+            if (d_cpa < repel_d_thresh and t_threat < repel_t_thresh) or d_cpa <= 0.0:
+                push_dir = self._compute_escape_push(
+                    r0, closest_offset, v_rel, safety_radius, forward_vec
+                )
+                repel_urgency = 1.0 / (
+                    (max(d_cpa, 0.0) + self.clearance_damping) * (t_threat + self.time_damping)
+                )
+                if d_cpa <= 0.0:
+                    repel_urgency *= 2.0
+                repel_vec += push_dir * repel_urgency
 
         # Treat active deployed mines as high-priority exclusion zones
-        mine_repel_dist = max(self.cpa_dist_threshold, 120.0)
+        mine_repel_dist = max(repel_d_thresh, 120.0)
         for mine in getattr(game_state, "mines", ()):
             mine_obs = self._mine_to_obstacle(mine)
-            t_cpa, d_cpa, r0, closest_offset = self.compute_cpa(ship_state, mine_obs, game_state.map_size)
-            if d_cpa < min_d_cpa:
+            t_threat, d_cpa, r0, closest_offset, v_rel, safety_radius = self.compute_cpa(
+                ship_state, mine_obs, game_state.map_size
+            )
+            mine_obs_urgency = 1.5 / ((max(d_cpa, 0.0) + 12.0) * (t_threat + 0.25))
+            if d_cpa <= 0.0:
+                mine_obs_urgency *= 2.0
+            if mine_obs_urgency > max_threat_urgency:
+                max_threat_urgency = mine_obs_urgency
                 min_d_cpa = d_cpa
-                min_t_cpa = t_cpa
+                min_t_cpa = t_threat
 
-            if d_cpa < mine_repel_dist and t_cpa <= self.max_lookahead:
-                if np.linalg.norm(closest_offset) > 1e-3:
-                    push_dir = -closest_offset
-                elif np.linalg.norm(r0) > 1e-3:
-                    push_dir = -r0
-                else:
-                    # Directly on top of a newly spawned mine: flee straight ahead
-                    push_dir = forward_vec.copy()
-                push_dir /= (np.linalg.norm(push_dir) + 1e-6)
-                mine_urgency = 5.0 / ((max(d_cpa, 0.0) + self.clearance_damping * 0.5) * (t_cpa + 0.25))
+            if (d_cpa < mine_repel_dist and t_threat < self.max_lookahead) or d_cpa <= 0.0:
+                push_dir = self._compute_escape_push(
+                    r0, closest_offset, v_rel, safety_radius, forward_vec
+                )
+                mine_urgency = 5.0 / (
+                    (max(d_cpa, 0.0) + self.clearance_damping * 0.5) * (t_threat + 0.25)
+                )
                 repel_vec += push_dir * mine_urgency
 
         self.closest_asteroid = best_target
@@ -491,15 +646,25 @@ class DionController(KesslerController):
         )
 
         has_obstacles = bool(game_state.asteroids) or bool(getattr(game_state, "mines", ()))
-        self.min_d_cpa = min_d_cpa if has_obstacles else float("inf")
-        self.min_t_cpa = min_t_cpa
+        self.min_d_cpa = min_d_cpa if has_obstacles else self._d_max
+        self.min_t_cpa = min_t_cpa if has_obstacles else self._t_max
 
         repel_norm = float(np.linalg.norm(repel_vec))
         escape_dir = (repel_vec / repel_norm) if repel_norm > 1e-6 else np.zeros(2)
         self.longitudinal_escape = float(np.dot(escape_dir, forward_vec))
-        self.lateral_escape = float(np.dot(escape_dir, left_vec))
+        raw_lat = float(np.dot(escape_dir, left_vec))
 
         self.bullet_time, self.theta_delta = self.compute_aim_intercept(ship_state, game_state)
+
+        # Nearest-axis lateral escape: align nose (forward thrust) OR tail (reverse thrust),
+        # cutting max evasion rotation from 180 deg down to 90 deg.
+        if self.longitudinal_escape > 0.05:
+            self.lateral_escape = raw_lat
+        elif self.longitudinal_escape < -0.05:
+            self.lateral_escape = -raw_lat
+        else:
+            # Escape is ~90 deg off nose: rotate toward the side that also brings us closer to target
+            self.lateral_escape = abs(raw_lat) if self.theta_delta >= 0.0 else -abs(raw_lat)
 
         (
             self.aim_turn_rate,
@@ -510,22 +675,41 @@ class DionController(KesslerController):
             self.threat_level,
         ) = self.evaluate_fis_tree()
 
-        # Deadzone the Low-threat centroid floor (0.25) so low threat gives 100% aiming
+        # Deadzone the Low-threat centroid floor
         evasion_blend = float(np.clip((self.threat_level - 0.25) / 0.55, 0.0, 1.0))
+
+        # Decoupled turn arbitration:
+        # Keep aiming while thrusting forward/backward along escape_dir. Only hand turn
+        # authority to evasion when threat is high AND escape is nearly perpendicular.
+        lateral_turn_need = float(np.clip((abs(raw_lat) - 0.35) / 0.45, 0.0, 1.0))
+        turn_evasion_weight = float(
+            np.clip((evasion_blend - 0.20) / 0.55, 0.0, 1.0) * lateral_turn_need
+        )
+
+        # Compensate for Mamdani centroid ceiling (120 -> 180 deg/s, 400 -> 480 px/s^2)
+        scaled_evade_turn = self.evade_turn_rate * 1.5
         blended_turn_rate = (
-            (1.0 - evasion_blend) * self.aim_turn_rate
-            + evasion_blend * self.evade_turn_rate
+            (1.0 - turn_evasion_weight) * self.aim_turn_rate
+            + turn_evasion_weight * scaled_evade_turn
         )
         self.turn_rate = float(np.clip(blended_turn_rate, *ship_state.turn_rate_range))
 
-        # Apply FIS thrust directly once above the low-threat deadzone; damp drift otherwise
-        active_thrust = thrust_cmd if evasion_blend > 0.0 else 0.0
+        # Apply evasion thrust immediately (even while aiming/shooting)
+        active_thrust = (thrust_cmd * 1.2) if (evasion_blend > 0.0 and repel_norm > 1e-6) else 0.0
         forward_speed = float(np.dot(self.ship_vel, forward_vec))
         braking_thrust = -1.2 * forward_speed * (1.0 - evasion_blend)
         self.thrust = float(np.clip(active_thrust + braking_thrust, *ship_state.thrust_range))
 
-        self.fire = bool(fire_cmd and ship_state.can_fire)
-        
+        # Fire on primary target OR opportunistically on any rock crossing our sights mid-dodge
+        opportunistic = (
+            self.has_opportunistic_shot(game_state, forward_vec)
+            if (not fire_cmd and turn_evasion_weight > 0.15)
+            else False
+        )
+        self.fire = bool(
+            game_state.asteroids and ship_state.can_fire and (fire_cmd or opportunistic)
+        )
+
         ship_speed = float(np.linalg.norm(self.ship_vel))
         self.drop_mine = bool(
             mine_cmd
