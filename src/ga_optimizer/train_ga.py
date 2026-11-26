@@ -1,17 +1,26 @@
 # -*- coding: utf-8 -*-
 """
-Genetic Algorithm trainer (v3) for DionController using Kessler Game scenarios.
+Genetic Algorithm trainer for DionController using Kessler Game scenarios.
+Supports Stage 1 (core), Stage 2 (FIS boundaries/arbitration), and Stage 3 (enemy awareness).
 """
+
+from __future__ import annotations
+
+import os
+
+# Set single-threaded BLAS before importing numpy to avoid CPU contention across workers.
+for _env_var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_env_var, "1")
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
+import inspect
 import json
-import math
-import os
 from pathlib import Path
 import sys
 import time
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _ROOT_DIR = Path(__file__).resolve().parent.parent
 _CTRL_DIR = _ROOT_DIR / "controller"
@@ -23,38 +32,85 @@ import numpy as np
 from kesslergame import GraphicsType, KesslerGame, Scenario, TrainerEnvironment
 
 from dion_controller import DionController
-from graphics_both import GraphicsBoth  # noqa: F401
 
-FITNESS_VERSION = "v3_full_fis_tuning"
+@dataclass(frozen=True)
+class FitnessWeights:
+    accuracy_weight: float = 5.0
+    death_penalty: float = 10.0
+    clear_bonus_weight: float = 10.0
+    enemy_death_bonus: float = 8.0
+    score_margin_weight: float = 0.5
 
-# Ordered MF gene pairs: (lower_gene, upper_gene, min_gap)
-# Keep chains ordered from lowest to highest gene.
-ORDERED_GENE_PAIRS: Tuple[Tuple[str, str, float], ...] = (
-    # Stage 1 kinematic & aiming MFs
-    ("evade_close_d_max", "evade_mid_d_peak", 10.0),
-    ("evade_soon_t_max", "evade_later_t_peak", 0.35),
-    ("aim_zero_width", "aim_small_peak", 0.05),
-    ("aim_small_peak", "aim_large_peak", 0.10),
-    ("evade_lat_deadband", "evade_lat_peak", 0.15),
-    # Stage 2 FIS boundary MFs
-    ("btime_long_min", "btime_short_max", 0.15),
-    ("aim_turn_z_half", "aim_turn_small_peak", 10.0),
-    ("aim_turn_small_peak", "aim_turn_large_start", 15.0),
-    ("thrust_z_half", "thrust_small_peak", 25.0),
-    ("thrust_small_peak", "thrust_large_start", 40.0),
-)
-
-# All genes unfrozen in v3
-FROZEN_GENES: Set[str] = set()
 
 # Per-worker state initialized once per process in ProcessPoolExecutor
 _WORKER_TRAINER: Optional[TrainerEnvironment] = None
 _WORKER_SCENARIOS: Optional[Sequence[Scenario]] = None
+_WORKER_WEIGHTS: FitnessWeights = FitnessWeights()
+_WORKER_OPPONENT_CHROM: Optional[Tuple[float, ...]] = None
+
+_SCENARIO_SUPPORTS_SEED = "seed" in inspect.signature(Scenario.__init__).parameters
+
+# Ordered (low_gene, high_gene, min_gap) FIS membership constraints
+_ORDERED_GENE_PAIRS: Tuple[Tuple[str, str, float], ...] = (
+    ("aim_zero_width", "aim_small_peak", 1e-3),
+    ("aim_small_peak", "aim_large_peak", 1e-3),
+    ("evade_close_d_max", "evade_mid_d_peak", 1.0),
+    ("evade_soon_t_max", "evade_later_t_peak", 0.05),
+    ("evade_lat_deadband", "evade_lat_peak", 0.02),
+    ("btime_long_min", "btime_short_max", 0.05),
+    ("aim_turn_z_half", "aim_turn_small_peak", 1.0),
+    ("aim_turn_small_peak", "aim_turn_large_start", 1.0),
+    ("thrust_z_half", "thrust_small_peak", 5.0),
+    ("thrust_small_peak", "thrust_large_start", 5.0),
+    ("enemy_mine_close_d", "enemy_mine_mid_d", 10.0),
+)
+
+_FROZEN_GENES: Tuple[Tuple[str, str, float], ...] = []
+
+_STAGE_1_GENES = frozenset(DionController.GA_PARAM_NAMES[:17])
+_STAGE_2_GENES = frozenset(DionController.GA_PARAM_NAMES[17:31])
+_STAGE_3_GENES = frozenset(DionController.GA_PARAM_NAMES[31:])
+
+
+def _validate_controller_schema() -> None:
+    n_names = len(DionController.GA_PARAM_NAMES)
+    n_bounds = len(DionController.GA_PARAM_BOUNDS)
+    n_defaults = len(DionController.DEFAULT_CHROMOSOME)
+    if not (n_names == n_bounds == n_defaults):
+        raise ValueError(
+            f"Controller chromosome mismatch: names={n_names}, bounds={n_bounds}, defaults={n_defaults}"
+        )
+
+def _build_active_mask(train_stage: str) -> np.ndarray:
+    names = DionController.GA_PARAM_NAMES
+    valid_names = set(names)
+    # unknown = _FROZEN_GENES - valid_names
+    # if unknown:
+    #     raise ValueError(f"Unknown gene(s) in _FROZEN_GENES: {sorted(unknown)}")
+
+    if train_stage == "all":
+        allowed = valid_names
+    elif train_stage == "stage1":
+        allowed = set(_STAGE_1_GENES)
+    elif train_stage == "stage2":
+        allowed = set(_STAGE_2_GENES)
+    elif train_stage == "stage3":
+        allowed = set(_STAGE_3_GENES)
+    elif train_stage == "stage23":
+        allowed = set(_STAGE_2_GENES | _STAGE_3_GENES)
+    else:
+        raise ValueError(f"Unknown train_stage '{train_stage}'.")
+
+    active_names = allowed #- _FROZEN_GENES
+    if not active_names:
+        raise ValueError(f"All genes for train_stage='{train_stage}' are frozen.")
+
+    return np.asarray([n in active_names for n in names], dtype=bool)
 
 
 def _default_train_settings() -> Dict[str, Any]:
     return {
-        "perf_tracker": False,
+        "perf_tracker": True,
         "graphics_type": None,
         "graphics_obj": None,
         "realtime_multiplier": 0,
@@ -62,210 +118,208 @@ def _default_train_settings() -> Dict[str, Any]:
     }
 
 
-def _make_seeded_asteroids(
-    count: int,
-    seed: int,
-    map_size: Tuple[int, int] = (1000, 800),
-    ship_pos: Tuple[float, float] = (500.0, 400.0),
-    min_ship_dist: float = 170.0,
-    sizes: Tuple[int, ...] = (2, 3, 4),
-    speed_range: Tuple[float, float] = (60.0, 150.0),
-) -> List[Dict[str, Any]]:
-    """Generates deterministic asteroid states with a guaranteed safe spawn radius around the ship."""
-    rng = np.random.default_rng(seed)
-    width, height = map_size
-    asteroids: List[Dict[str, Any]] = []
-
-    while len(asteroids) < count:
-        x = float(rng.uniform(0.0, width))
-        y = float(rng.uniform(0.0, height))
-        dx = (x - ship_pos[0] + width / 2.0) % width - width / 2.0
-        dy = (y - ship_pos[1] + height / 2.0) % height - height / 2.0
-        if math.hypot(dx, dy) < min_ship_dist:
-            continue
-        asteroids.append(
-            {
-                "position": (x, y),
-                "angle": float(rng.uniform(0.0, 360.0)),
-                "speed": float(rng.uniform(*speed_range)),
-                "size": int(rng.choice(sizes)),
-            }
-        )
-    return asteroids
+def _make_scenario(seed: int, **kwargs: Any) -> Scenario:
+    if _SCENARIO_SUPPORTS_SEED:
+        kwargs["seed"] = seed
+    return Scenario(**kwargs)
 
 
-def _make_large_headon_asteroids(
-    ship_pos: Tuple[float, float] = (500.0, 400.0),
-    map_size: Tuple[int, int] = (1000, 800),
-) -> List[Dict[str, Any]]:
-    """Staggered size-4 asteroids aimed directly at the ship from multiple bearings."""
-    width, height = map_size
-    specs = [
-        # (bearing_deg, distance_px, speed_px_s, offset_deg)
-        (0.0, 280.0, 135.0, 0.0),
-        (90.0, 340.0, 145.0, 2.0),
-        (205.0, 310.0, 125.0, -2.0),
-        (310.0, 390.0, 155.0, 0.0),
-        (135.0, 430.0, 160.0, 3.0),
-        (45.0, 460.0, 140.0, -3.0),
-        (260.0, 360.0, 120.0, 1.0),
-        (175.0, 480.0, 165.0, 0.0),
-    ]
-    asteroids: List[Dict[str, Any]] = []
-    for bearing, dist, speed, offset in specs:
-        rad = math.radians(bearing)
-        ax = (ship_pos[0] + dist * math.cos(rad)) % width
-        ay = (ship_pos[1] + dist * math.sin(rad)) % height
-        aim_back = (bearing + 180.0 + offset) % 360.0
-        asteroids.append(
-            {
-                "position": (ax, ay),
-                "angle": aim_back,
-                "speed": speed,
-                "size": 4,
-            }
-        )
-    return asteroids
-
-
-def build_training_scenarios() -> List[Scenario]:
+def build_training_scenarios(base_seed: int = 42, mode: str = "all") -> List[Scenario]:
     """
-    Five deterministic scenarios covering large head-on dodging, splitting,
-    high-speed combat, dense mine clusters, and tight-arena wraparound aiming.
+    Creates deterministic training scenarios covering both solo asteroid clearing
+    (Stages 1 & 2) and 2-ship competitive duels (Stage 3 Enemy Awareness).
     """
-    base_ship = {
-        "position": (500.0, 400.0),
-        "angle": 90.0,
-        "lives": 3,
-        "team": 1,
-        "mines_remaining": 3,
-    }
-
-    return [
-        Scenario(
-            name="GA_Large_HeadOn",
-            asteroid_states=_make_large_headon_asteroids(),
-            ship_states=[dict(base_ship)],
-            map_size=(1000, 800),
-            time_limit=45.0,
-            ammo_limit_multiplier=0,
-            stop_if_no_ammo=False,
-        ),
-        Scenario(
-            name="GA_Fast_Mixed",
-            asteroid_states=_make_seeded_asteroids(
-                count=12, seed=101, sizes=(3, 4), speed_range=(110.0, 185.0)
-            ),
-            ship_states=[dict(base_ship)],
-            map_size=(1000, 800),
-            time_limit=50.0,
-            ammo_limit_multiplier=0,
-            stop_if_no_ammo=False,
-        ),
-        Scenario(
-            name="GA_Balanced_Medium",
-            asteroid_states=_make_seeded_asteroids(
-                count=15, seed=202, sizes=(2, 3, 4), speed_range=(70.0, 140.0)
-            ),
-            ship_states=[dict(base_ship)],
-            map_size=(1000, 800),
-            time_limit=60.0,
-            ammo_limit_multiplier=0,
-            stop_if_no_ammo=False,
-        ),
-        Scenario(
-            name="GA_Dense_Cluster",
-            asteroid_states=_make_seeded_asteroids(
-                count=25, seed=303, sizes=(2, 3, 4), speed_range=(55.0, 125.0)
-            ),
-            ship_states=[dict(base_ship)],
-            map_size=(1000, 800),
-            time_limit=60.0,
-            ammo_limit_multiplier=0,
-            stop_if_no_ammo=False,
-        ),
-        Scenario(
-            name="GA_Tight_Arena",
-            asteroid_states=_make_seeded_asteroids(
-                count=10,
-                seed=404,
-                map_size=(750, 600),
-                ship_pos=(375.0, 300.0),
-                min_ship_dist=140.0,
-                sizes=(3, 4),
-                speed_range=(85.0, 155.0),
-            ),
+    solo_scenarios = [
+        _make_scenario(
+            seed=base_seed + 1,
+            name="GA_Sparse_Drift",
+            num_asteroids=10,
             ship_states=[
-                {
-                    "position": (375.0, 300.0),
-                    "angle": 90.0,
-                    "lives": 3,
-                    "team": 1,
-                    "mines_remaining": 3,
-                }
+                {"position": (500.0, 400.0), "angle": 90.0, "lives": 3, "team": 1, "mines_remaining": 3}
             ],
-            map_size=(750, 600),
-            time_limit=45.0,
+            map_size=(1000, 800),
+            time_limit=30.0,
+            ammo_limit_multiplier=0,
+            stop_if_no_ammo=False,
+        ),
+        _make_scenario(
+            seed=base_seed + 2,
+            name="GA_Dense_Cluster",
+            num_asteroids=25,
+            ship_states=[
+                {"position": (500.0, 400.0), "angle": 0.0, "lives": 3, "team": 1, "mines_remaining": 3}
+            ],
+            map_size=(1000, 800),
+            time_limit=30.0,
+            ammo_limit_multiplier=0,
+            stop_if_no_ammo=False,
+        ),
+        _make_scenario(
+            seed=base_seed + 3,
+            name="GA_High_Tempo_Sprint",
+            num_asteroids=18,
+            ship_states=[
+                {"position": (250.0, 200.0), "angle": 45.0, "lives": 3, "team": 1, "mines_remaining": 3}
+            ],
+            map_size=(1000, 800),
+            time_limit=20.0,
             ammo_limit_multiplier=0,
             stop_if_no_ammo=False,
         ),
     ]
 
+    duel_scenarios = [
+        # Wide separation: exercises enemy_stalk_weight, lead-time mine trapping, and score race.
+        _make_scenario(
+            seed=base_seed + 101,
+            name="GA_Duel_Open",
+            num_asteroids=18,
+            ship_states=[
+                {"position": (250.0, 400.0), "angle": 0.0, "lives": 3, "team": 1, "mines_remaining": 3},
+                {"position": (750.0, 400.0), "angle": 180.0, "lives": 3, "team": 2, "mines_remaining": 3},
+            ],
+            map_size=(1000, 800),
+            time_limit=30.0,
+            ammo_limit_multiplier=0,
+            stop_if_no_ammo=False,
+        ),
+        # Close-quarters dense field: heavily stresses enemy_ship_buffer and close/mid enemy mine distances.
+        _make_scenario(
+            seed=base_seed + 102,
+            name="GA_Duel_Close_Dense",
+            num_asteroids=24,
+            ship_states=[
+                {"position": (420.0, 400.0), "angle": 45.0, "lives": 3, "team": 1, "mines_remaining": 3},
+                {"position": (580.0, 400.0), "angle": 225.0, "lives": 3, "team": 2, "mines_remaining": 3},
+            ],
+            map_size=(1000, 800),
+            time_limit=25.0,
+            ammo_limit_multiplier=0,
+            stop_if_no_ammo=False,
+        ),
+    ]
 
-def score_scenario_result(score: Any, scenario: Scenario) -> float:
+    if mode == "solo":
+        return solo_scenarios
+    if mode == "duel":
+        return duel_scenarios
+    return solo_scenarios + duel_scenarios
+
+
+def _is_multi_ship(scenario: Scenario) -> bool:
+    return len(getattr(scenario, "ship_states", [])) > 1
+
+
+def _extract_metrics(
+    score: Any,
+    team_score: Any,
+    scenario: Scenario,
+    team_id: int = 1,
+) -> Dict[str, float]:
     """
-    Computes fitness for a single KesslerGame / TrainerEnvironment run.
-    Balances lethality, accuracy, survival, and genuine full-clear speed.
+    Safely pulls performance metrics from Kessler Game score and team objects across versions.
     """
-    team = score.teams[0]
-    hits = float(getattr(team, "asteroids_hit", getattr(team, "asteroids_destroyed", 0.0)))
-    bullets_hit = float(getattr(team, "bullets_hit", 0.0))
-    bullets_fired = float(getattr(team, "bullets_fired", getattr(team, "shots_fired", 0.0)))
-    accuracy = float(
-        getattr(team, "accuracy", bullets_hit / bullets_fired if bullets_fired > 0.0 else 0.0)
+    asteroids_hit = float(
+        getattr(team_score, "asteroids_hit", getattr(team_score, "asteroids_destroyed", 0.0))
     )
-    deaths = int(getattr(team, "deaths", 0))
+    bullets_hit = float(getattr(team_score, "bullets_hit", 0.0))
+    bullets_fired = float(
+        getattr(team_score, "bullets_fired", getattr(team_score, "shots_fired", 0.0))
+    )
+    mines_dropped = float(
+        getattr(team_score, "mines_dropped", getattr(team_score, "mines_fired", 0.0))
+    )
+    deaths = float(getattr(team_score, "deaths", 0.0))
 
     sim_time = float(
-        getattr(score, "sim_time", getattr(team, "sim_time", scenario.time_limit))
+        getattr(score, "sim_time", getattr(team_score, "sim_time", scenario.time_limit))
     )
-    time_limit = float(max(scenario.time_limit, 1e-6))
+    accuracy = float(
+        getattr(team_score, "accuracy", bullets_hit / bullets_fired if bullets_fired > 0.0 else 0.0)
+    )
 
-    stop_reason_str = str(getattr(score, "stop_reason", "")).lower()
-    cleared_all = "no_asteroids" in stop_reason_str
+    # Only award the clear-time bonus when all asteroids were cleared, not on early death.
+    stop_reason = getattr(score, "stop_reason", None)
+    if stop_reason is not None:
+        cleared = "no_asteroids" in str(stop_reason).lower()
+    else:
+        team_ships = [
+            s for s in getattr(scenario, "ship_states", []) if int(s.get("team", 1)) == team_id
+        ]
+        initial_lives = sum(int(s.get("lives", 3)) for s in team_ships) or 3
+        cleared = sim_time < float(scenario.time_limit) and deaths < initial_lives
+
     time_remaining_ratio = (
-        max(0.0, (time_limit - sim_time) / time_limit) if cleared_all else 0.0
+        max(0.0, (float(scenario.time_limit) - sim_time) / max(float(scenario.time_limit), 1e-6))
+        if cleared
+        else 0.0
     )
 
-    survival_ratio = 1.0 if cleared_all else min(1.0, sim_time / time_limit)
+    return {
+        "asteroids_hit": asteroids_hit,
+        "bullets_fired": bullets_fired,
+        "bullets_hit": bullets_hit,
+        "mines_dropped": mines_dropped,
+        "accuracy": accuracy,
+        "deaths": deaths,
+        "time_remaining_ratio": time_remaining_ratio,
+    }
 
-    raw_score = (
-        1.0 * hits
-        + 20.0 * accuracy
-        + 15.0 * survival_ratio
-        + 35.0 * time_remaining_ratio
-        + (25.0 if cleared_all else 0.0)
-        - 45.0 * deaths
-    )
 
-    survival_multiplier = 0.75 ** deaths
-    return raw_score * survival_multiplier if raw_score > 0.0 else raw_score
+def _select_team_scores(score: Any) -> Tuple[Any, Optional[Any]]:
+    teams = list(score.teams)
+    if len(teams) == 1:
+        return teams[0], None
+    my_team = next((t for t in teams if getattr(t, "team_id", None) == 1), teams[0])
+    enemy_team = next((t for t in teams if t is not my_team), teams[1])
+    return my_team, enemy_team
 
 
 def evaluate_chromosome(
     chromosome: Sequence[float],
     trainer: TrainerEnvironment,
     scenarios: Sequence[Scenario],
+    weights: FitnessWeights = FitnessWeights(),
+    opponent_chromosome: Optional[Sequence[float]] = None,
 ) -> float:
     """
-    Evaluates DionController(chromosome) across training scenarios and returns mean fitness.
+    Evaluates DionController(chromosome) across solo and duel scenarios and returns mean fitness.
     """
+    opp_chrom = (
+        opponent_chromosome
+        if opponent_chromosome is not None
+        else DionController.DEFAULT_CHROMOSOME
+    )
     total_fitness = 0.0
 
     for scenario in scenarios:
-        controller = DionController(chromosome=chromosome)
-        score, _ = trainer.run(scenario=scenario, controllers=[controller])
-        total_fitness += score_scenario_result(score, scenario)
+        candidate = DionController(chromosome=chromosome)
+        if _is_multi_ship(scenario):
+            opponent = DionController(chromosome=opp_chrom)
+            controllers = [candidate, opponent]
+        else:
+            controllers = [candidate]
+
+        score, _ = trainer.run(scenario=scenario, controllers=controllers)
+        my_team, enemy_team = _select_team_scores(score)
+        metrics = _extract_metrics(score, my_team, scenario, team_id=1)
+
+        scenario_fitness = (
+            metrics["asteroids_hit"]
+            + weights.accuracy_weight * metrics["accuracy"]
+            - weights.death_penalty * metrics["deaths"]
+            + weights.clear_bonus_weight * metrics["time_remaining_ratio"]
+        )
+
+        if enemy_team is not None:
+            enemy_metrics = _extract_metrics(score, enemy_team, scenario, team_id=2)
+            scenario_fitness += (
+                weights.enemy_death_bonus * enemy_metrics["deaths"]
+                + weights.score_margin_weight
+                * (metrics["asteroids_hit"] - enemy_metrics["asteroids_hit"])
+            )
+
+        total_fitness += scenario_fitness
 
     return float(total_fitness / max(len(scenarios), 1))
 
@@ -273,9 +327,13 @@ def evaluate_chromosome(
 def _init_worker(
     scenarios: Sequence[Scenario],
     trainer_settings: Dict[str, Any],
+    weights: FitnessWeights,
+    opponent_chromosome: Tuple[float, ...],
 ) -> None:
-    """Initializes process-local trainer and scenario data once per worker process."""
-    global _WORKER_TRAINER, _WORKER_SCENARIOS
+    """
+    Initializes process-local trainer and scenario data once per worker process.
+    """
+    global _WORKER_TRAINER, _WORKER_SCENARIOS, _WORKER_WEIGHTS, _WORKER_OPPONENT_CHROM
 
     for _p in (str(_ROOT_DIR), str(_CTRL_DIR)):
         if _p not in sys.path:
@@ -283,15 +341,21 @@ def _init_worker(
 
     _WORKER_TRAINER = TrainerEnvironment(settings=trainer_settings)
     _WORKER_SCENARIOS = scenarios
+    _WORKER_WEIGHTS = weights
+    _WORKER_OPPONENT_CHROM = opponent_chromosome
 
 
 def _eval_worker_chromosome(chromosome: List[float]) -> float:
-    """Worker entry point used by ProcessPoolExecutor to score a single chromosome."""
+    """
+    Worker entry point used by ProcessPoolExecutor to score a single chromosome.
+    """
     assert _WORKER_TRAINER is not None and _WORKER_SCENARIOS is not None
     return evaluate_chromosome(
         chromosome=chromosome,
         trainer=_WORKER_TRAINER,
         scenarios=_WORKER_SCENARIOS,
+        weights=_WORKER_WEIGHTS,
+        opponent_chromosome=_WORKER_OPPONENT_CHROM,
     )
 
 
@@ -302,22 +366,30 @@ def _save_checkpoint(
     best_fitness: float,
     best_chromosome: np.ndarray,
     population: np.ndarray,
+    scenario_names: Sequence[str],
+    train_stage: str,
+    rng_state: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Persists full GA progress every generation (atomic write via temp file)."""
+    """
+    Persists full GA progress every generation (atomic-friendly write via temp file).
+    """
     ckpt_file = Path(checkpoint_path)
     ckpt_file.parent.mkdir(parents=True, exist_ok=True)
     tmp_file = ckpt_file.with_suffix(ckpt_file.suffix + ".tmp")
 
     payload: Dict[str, Any] = {
-        "fitness_version": FITNESS_VERSION,
         "last_completed_generation": int(generation),
         "generation_best_fitness": float(gen_best_fitness),
         "best_fitness": float(best_fitness),
+        "train_stage": train_stage,
+        "scenario_names": list(scenario_names),
         "param_names": list(DionController.GA_PARAM_NAMES),
         "chromosome": best_chromosome.tolist(),
         "best_chromosome": best_chromosome.tolist(),
         "population": population.tolist(),
     }
+    if rng_state is not None:
+        payload["rng_state"] = rng_state
 
     with open(tmp_file, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2)
@@ -325,7 +397,10 @@ def _save_checkpoint(
 
 
 def _load_checkpoint(resume_path: str) -> Optional[Dict[str, Any]]:
-    """Loads an existing checkpoint JSON if present; returns None if not found."""
+    """
+    Loads an existing checkpoint JSON if present; returns None if not found.
+    Supports both exact matches and older stage schemas (migrated by param name).
+    """
     ckpt_file = Path(resume_path)
     if not ckpt_file.exists():
         print(f"Checkpoint not found at '{resume_path}' — starting fresh.")
@@ -335,58 +410,86 @@ def _load_checkpoint(resume_path: str) -> Optional[Dict[str, Any]]:
         return json.load(f)
 
 
+def _load_chromosome_from_file(path: str) -> Tuple[float, ...]:
+    ckpt = _load_checkpoint(path)
+    if ckpt is None:
+        raise FileNotFoundError(f"Opponent checkpoint not found: '{path}'")
+    raw = ckpt.get("best_chromosome", ckpt.get("chromosome"))
+    saved_names = ckpt.get("param_names")
+    if raw is None:
+        raise ValueError(f"No chromosome found in '{path}'.")
+
+    # Map by name if checkpoint came from an earlier stage
+    base = list(DionController.DEFAULT_CHROMOSOME)
+    if saved_names and len(saved_names) == len(raw):
+        by_name = dict(zip(saved_names, raw))
+        for idx, name in enumerate(DionController.GA_PARAM_NAMES):
+            if name in by_name:
+                base[idx] = float(by_name[name])
+        return tuple(base)
+
+    if len(raw) != len(base):
+        raise ValueError(
+            f"Opponent chromosome length {len(raw)} does not match {len(base)} and has no param_names."
+        )
+    return tuple(float(v) for v in raw)
+
+
 class ChromosomeGA:
-    """Real-valued Genetic Algorithm for evolving DionController chromosomes."""
+    """
+    Real-valued Genetic Algorithm for evolving DionController chromosomes.
+    """
 
     def __init__(
         self,
         bounds: Sequence[Tuple[float, float]],
-        param_names: Optional[Sequence[str]] = None,
-        seed_chromosome: Optional[Sequence[float]] = None,
-        pop_size: int = 40,
-        generations: int = 35,
-        crossover_rate: float = 0.85,
-        mutation_rate: float = 0.12,
-        mutation_sigma_start: float = 0.10,
-        mutation_sigma_end: float = 0.02,
-        blx_alpha: float = 0.20,
-        elite_count: int = 4,
+        param_names: Sequence[str] = DionController.GA_PARAM_NAMES,
+        seed_chromosome: Sequence[float] | None = None,
+        active_mask: Optional[np.ndarray] = None,
+        pop_size: int = 24,
+        generations: int = 25,
+        crossover_rate: float = 0.8,
+        mutation_rate: float = 0.20,
+        mutation_sigma: float = 0.15,
+        elite_count: int = 2,
         tournament_size: int = 3,
         rng_seed: int = 42,
-        num_workers: Optional[int] = None,
+        num_workers: int | None = None,
     ):
         self.bounds = np.asarray(bounds, dtype=float)
         self.lower = self.bounds[:, 0]
         self.upper = self.bounds[:, 1]
         self.span = np.maximum(self.upper - self.lower, 1e-9)
         self.num_genes = len(bounds)
-        self.param_names = list(param_names) if param_names is not None else []
+        self.param_names = tuple(param_names)
         self._name_to_idx = {name: i for i, name in enumerate(self.param_names)}
 
-        # Propagate effective upper bounds backward so multi-gene chains always stay feasible
-        self.upper_eff = self.upper.copy()
-        for _ in range(len(ORDERED_GENE_PAIRS)):
-            for low_name, high_name, min_gap in ORDERED_GENE_PAIRS:
-                i_lo = self._name_to_idx.get(low_name)
-                i_hi = self._name_to_idx.get(high_name)
-                if i_lo is None or i_hi is None:
-                    continue
-                self.upper_eff[i_lo] = min(
-                    self.upper_eff[i_lo], self.upper_eff[i_hi] - min_gap
-                )
+        self.active_mask = (
+            np.asarray(active_mask, dtype=bool)
+            if active_mask is not None
+            else np.ones(self.num_genes, dtype=bool)
+        )
+        if self.active_mask.shape != (self.num_genes,):
+            raise ValueError("active_mask length must match number of genes.")
+
+        self._ordered_pairs: List[Tuple[int, int, float]] = [
+            (self._name_to_idx[lo], self._name_to_idx[hi], gap)
+            for lo, hi, gap in _ORDERED_GENE_PAIRS
+            if lo in self._name_to_idx and hi in self._name_to_idx
+        ]
 
         self.seed_chromosome = (
-            np.asarray(seed_chromosome, dtype=float) if seed_chromosome is not None else None
+            self._repair(np.asarray(seed_chromosome, dtype=float))
+            if seed_chromosome is not None
+            else None
         )
-        self.pop_size = max(2, int(pop_size))
-        self.generations = max(1, int(generations))
+        self.pop_size = max(1, pop_size)
+        self.generations = generations
         self.crossover_rate = crossover_rate
         self.mutation_rate = mutation_rate
-        self.mutation_sigma_start = mutation_sigma_start
-        self.mutation_sigma_end = mutation_sigma_end
-        self.blx_alpha = blx_alpha
-        self.elite_count = max(1, min(elite_count, self.pop_size - 1))
-        self.tournament_size = max(2, min(tournament_size, self.pop_size))
+        self.mutation_sigma = mutation_sigma
+        self.elite_count = max(0, min(elite_count, self.pop_size - 1))
+        self.tournament_size = max(1, min(tournament_size, self.pop_size))
         self.rng = np.random.default_rng(rng_seed)
 
         cpu_total = os.cpu_count() or 1
@@ -394,146 +497,158 @@ class ChromosomeGA:
 
     def _repair(self, individual: np.ndarray) -> np.ndarray:
         """
-        Clips to bounds, locks any frozen genes to seed values, and enforces
-        minimum separation across ordered (and chained) membership-function gene pairs.
+        Clips genes to bounds and enforces strict ordering on FIS membership pairs
+        without modifying frozen genes.
         """
-        fixed = np.clip(np.asarray(individual, dtype=float), self.lower, self.upper_eff)
-
-        if self.seed_chromosome is not None and len(self.seed_chromosome) == self.num_genes:
-            for gene_name in FROZEN_GENES:
-                idx = self._name_to_idx.get(gene_name)
-                if idx is not None:
-                    fixed[idx] = float(
-                        np.clip(self.seed_chromosome[idx], self.lower[idx], self.upper[idx])
-                    )
-
-        for low_name, high_name, min_gap in ORDERED_GENE_PAIRS:
-            i_lo = self._name_to_idx.get(low_name)
-            i_hi = self._name_to_idx.get(high_name)
-            if i_lo is None or i_hi is None:
+        chrom = np.clip(individual.copy(), self.lower, self.upper)
+        for lo_idx, hi_idx, gap in self._ordered_pairs:
+            lo_active = bool(self.active_mask[lo_idx])
+            hi_active = bool(self.active_mask[hi_idx])
+            if lo_active and hi_active and chrom[lo_idx] > chrom[hi_idx]:
+                # Swap only if values lie within each other's bounds
+                if (
+                    self.lower[lo_idx] <= chrom[hi_idx] <= self.upper[lo_idx]
+                    and self.lower[hi_idx] <= chrom[lo_idx] <= self.upper[hi_idx]
+                ):
+                    chrom[lo_idx], chrom[hi_idx] = chrom[hi_idx], chrom[lo_idx]
+            if chrom[lo_idx] + gap <= chrom[hi_idx]:
                 continue
-            fixed[i_lo] = float(np.clip(fixed[i_lo], self.lower[i_lo], self.upper_eff[i_lo]))
-            hi_floor = max(self.lower[i_hi], fixed[i_lo] + min_gap)
-            fixed[i_hi] = float(np.clip(fixed[i_hi], hi_floor, self.upper_eff[i_hi]))
+            elif hi_active:
+                chrom[hi_idx] = min(self.upper[hi_idx], max(self.lower[hi_idx], chrom[lo_idx] + gap))
+            elif lo_active:
+                chrom[lo_idx] = max(self.lower[lo_idx], min(self.upper[lo_idx], chrom[hi_idx] - gap))
+        return np.clip(chrom, self.lower, self.upper)
 
-        return fixed
+    def _apply_frozen(self, individual: np.ndarray, anchor: Optional[np.ndarray] = None) -> np.ndarray:
+        ref = anchor if anchor is not None else self.seed_chromosome
+        if ref is None or np.all(self.active_mask):
+            return self._repair(individual)
+        out = individual.copy()
+        out[~self.active_mask] = ref[~self.active_mask]
+        return self._repair(out)
 
-    def _migrate_vector(
-        self, raw_vec: Sequence[float], saved_names: Sequence[str]
-    ) -> np.ndarray:
-        """Maps a checkpoint vector from an older gene schema onto the current gene list."""
-        if self.seed_chromosome is not None and len(self.seed_chromosome) == self.num_genes:
-            migrated = self.seed_chromosome.copy()
-        else:
-            migrated = 0.5 * (self.lower + self.upper)
-
-        for name, val in zip(saved_names, raw_vec):
-            idx = self._name_to_idx.get(name)
-            if idx is not None:
-                migrated[idx] = float(val)
-
-        return self._repair(migrated)
-
-    def init_population(self) -> np.ndarray:
-        """
-        Gen 0 composition when a seed chromosome is provided:
-        - index 0: exact seed chromosome (baseline)
-        - ~50%: local Gaussian perturbations around seed (sigma = 8% of gene span)
-        - ~50%: uniform random exploration across full bounds
-        """
+    def init_population(self, anchor: Optional[np.ndarray] = None) -> np.ndarray:
+        ref = anchor if anchor is not None else self.seed_chromosome
         pop = self.rng.uniform(self.lower, self.upper, size=(self.pop_size, self.num_genes))
 
-        if self.seed_chromosome is not None and len(self.seed_chromosome) == self.num_genes:
-            seed = self._repair(self.seed_chromosome)
-            pop[0] = seed
-            n_local = max(1, int(0.50 * (self.pop_size - 1)))
-            for idx in range(1, min(1 + n_local, self.pop_size)):
-                noise = self.rng.normal(0.0, 0.08 * self.span, size=self.num_genes)
-                pop[idx] = seed + noise
-
-        for idx in range(self.pop_size):
-            pop[idx] = self._repair(pop[idx])
+        if ref is not None and len(ref) == self.num_genes:
+            ref_clean = self._repair(ref)
+            pop[0] = ref_clean.copy()
+            # Warm-start half the population near the converged seed on active genes
+            n_local = max(0, (self.pop_size - 1) // 2)
+            for i in range(1, 1 + n_local):
+                cand = ref_clean.copy()
+                noise = self.rng.normal(0.0, self.mutation_sigma * self.span, size=self.num_genes)
+                cand[self.active_mask] += noise[self.active_mask]
+                pop[i] = self._apply_frozen(cand, anchor=ref_clean)
+            for i in range(1 + n_local, self.pop_size):
+                pop[i] = self._apply_frozen(pop[i], anchor=ref_clean)
+        else:
+            pop = np.asarray([self._repair(ind) for ind in pop], dtype=float)
 
         return pop
 
-    def _restore_state(
-        self, checkpoint: Dict[str, Any]
-    ) -> Tuple[int, np.ndarray, np.ndarray, float]:
-        """Restores state, automatically migrating older v2 checkpoints to the v3 gene schema."""
-        saved_names = checkpoint.get("param_names")
-        schema_changed = (
-            saved_names is not None and list(saved_names) != self.param_names
+    def _map_vector_by_names(
+        self,
+        raw_vec: Sequence[float],
+        saved_names: Optional[Sequence[str]],
+        fallback: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Maps a saved chromosome vector into the current schema.
+        Returns (mapped_vector, mask_of_migrated_genes).
+        """
+        mapped = fallback.copy()
+        present_mask = np.zeros(self.num_genes, dtype=bool)
+
+        if saved_names is not None and len(saved_names) == len(raw_vec):
+            by_name = dict(zip(saved_names, raw_vec))
+            for idx, name in enumerate(self.param_names):
+                if name in by_name:
+                    mapped[idx] = float(by_name[name])
+                    present_mask[idx] = True
+            return self._repair(mapped), present_mask
+
+        if len(raw_vec) == self.num_genes:
+            return self._repair(np.asarray(raw_vec, dtype=float)), np.ones(self.num_genes, dtype=bool)
+
+        raise ValueError(
+            f"Cannot migrate checkpoint vector of length {len(raw_vec)} to {self.num_genes} genes "
+            "without matching 'param_names'."
         )
-        version_changed = checkpoint.get("fitness_version") != FITNESS_VERSION
+
+    def _restore_state(
+        self,
+        checkpoint: Dict[str, Any],
+        scenario_names: Sequence[str],
+    ) -> Tuple[int, np.ndarray, np.ndarray, float]:
+        """
+        Restores GA state from a checkpoint. Automatically migrates older stage checkpoints
+        (e.g., 17-gene or 31-gene) into the current 36-gene schema.
+        """
+        saved_names = checkpoint.get("param_names")
+        exact_schema = saved_names is None or list(saved_names) == list(self.param_names)
+        saved_scenarios = checkpoint.get("scenario_names")
+        same_scenarios = saved_scenarios is None or list(saved_scenarios) == list(scenario_names)
+
+        fallback = (
+            self.seed_chromosome.copy()
+            if self.seed_chromosome is not None
+            else self.rng.uniform(self.lower, self.upper)
+        )
 
         raw_best = checkpoint.get("best_chromosome", checkpoint.get("chromosome"))
         if raw_best is not None:
-            if schema_changed:
-                best_chrom = self._migrate_vector(raw_best, saved_names)
-            elif len(raw_best) == self.num_genes:
-                best_chrom = self._repair(np.asarray(raw_best, dtype=float))
-            else:
-                best_chrom = self.init_population()[0]
+            best_chrom, migrated_mask = self._map_vector_by_names(raw_best, saved_names, fallback)
         else:
-            best_chrom = self.init_population()[0]
+            best_chrom = fallback.copy()
+            migrated_mask = np.zeros(self.num_genes, dtype=bool)
 
-        if schema_changed or version_changed:
+        if not exact_schema:
+            added = [n for n, present in zip(self.param_names, migrated_mask) if not present]
             print(
-                f"Migrating checkpoint (version='{checkpoint.get('fitness_version')}', "
-                f"genes={len(saved_names) if saved_names else 'unknown'}) -> "
-                f"'{FITNESS_VERSION}' ({self.num_genes} genes); resetting generation counter to 0."
+                f"Migrated checkpoint ({int(np.sum(migrated_mask))}/{self.num_genes} genes matched). "
+                f"Initialized new genes from defaults/bounds: {added}"
             )
-            start_gen = 0
-            best_fit = -float("inf")
-        else:
-            start_gen = int(checkpoint.get("last_completed_generation", -1)) + 1
-            best_fit = float(
-                checkpoint.get("best_fitness", checkpoint.get("fitness", -float("inf")))
+            pop = self.init_population(anchor=best_chrom)
+            # Re-evaluate from generation 0 because chromosome/scenario space changed
+            return 0, pop, best_chrom, -float("inf")
+
+        rng_state = checkpoint.get("rng_state")
+        if isinstance(rng_state, dict):
+            try:
+                self.rng.bit_generator.state = rng_state
+            except (KeyError, TypeError, ValueError):
+                pass
+
+        start_gen = int(checkpoint.get("last_completed_generation", -1)) + 1
+        best_fit = (
+            float(checkpoint.get("best_fitness", checkpoint.get("fitness", -float("inf"))))
+            if same_scenarios
+            else -float("inf")
+        )
+        if not same_scenarios:
+            print(
+                "Scenario suite changed since checkpoint — keeping population/best chromosome "
+                "but resetting best fitness baseline."
             )
 
         raw_pop = checkpoint.get("population")
         if raw_pop is not None:
-            if schema_changed and saved_names is not None:
-                saved_set = set(saved_names)
-                new_indices = [
-                    i for i, name in enumerate(self.param_names) if name not in saved_set
-                ]
-                migrated_rows: List[np.ndarray] = [best_chrom.copy()]
-                for row in raw_pop:
-                    if len(migrated_rows) >= self.pop_size:
-                        break
-                    ind = self._migrate_vector(row, saved_names)
-                    if new_indices:
-                        # Perturb newly added Stage 2 genes so Gen 0 explores them immediately
-                        if len(migrated_rows) < self.pop_size // 2:
-                            for idx in new_indices:
-                                ind[idx] += float(self.rng.normal(0.0, 0.12 * self.span[idx]))
-                        else:
-                            for idx in new_indices:
-                                ind[idx] = float(
-                                    self.rng.uniform(self.lower[idx], self.upper[idx])
-                                )
-                    migrated_rows.append(self._repair(ind))
-                while len(migrated_rows) < self.pop_size:
-                    noise = self.rng.normal(0.0, 0.08 * self.span, size=self.num_genes)
-                    migrated_rows.append(self._repair(best_chrom + noise))
-                return start_gen, np.asarray(migrated_rows, dtype=float), best_chrom, best_fit
-
             restored_pop = np.asarray(raw_pop, dtype=float)
             if restored_pop.ndim == 2 and restored_pop.shape[1] == self.num_genes:
                 restored_pop = np.asarray(
-                    [self._repair(ind) for ind in restored_pop], dtype=float
+                    [self._apply_frozen(ind, anchor=best_chrom) for ind in restored_pop],
+                    dtype=float,
                 )
                 if restored_pop.shape[0] > self.pop_size:
                     restored_pop = restored_pop[: self.pop_size]
                 elif restored_pop.shape[0] < self.pop_size:
-                    pad = self.init_population()[: self.pop_size - restored_pop.shape[0]]
+                    pad = self.init_population(anchor=best_chrom)[: self.pop_size - restored_pop.shape[0]]
                     restored_pop = np.vstack([restored_pop, pad])
-                restored_pop[0] = best_chrom.copy()
                 return start_gen, restored_pop, best_chrom, best_fit
 
-        pop = self.init_population()
-        pop[0] = best_chrom.copy()
+        pop = self.init_population(anchor=best_chrom)
         return start_gen, pop, best_chrom, best_fit
 
     def _tournament_select(self, pop: np.ndarray, fitnesses: np.ndarray) -> np.ndarray:
@@ -542,46 +657,64 @@ class ChromosomeGA:
         return pop[best_idx].copy()
 
     def _crossover(
-        self, parent_a: np.ndarray, parent_b: np.ndarray
+        self, parent_a: np.ndarray, parent_b: np.ndarray, anchor: np.ndarray
     ) -> Tuple[np.ndarray, np.ndarray]:
         if self.rng.random() > self.crossover_rate:
             return parent_a.copy(), parent_b.copy()
 
+        alpha = 0.3
         diff = np.abs(parent_a - parent_b)
-        low = np.minimum(parent_a, parent_b) - self.blx_alpha * diff
-        high = np.maximum(parent_a, parent_b) + self.blx_alpha * diff
+        low = np.minimum(parent_a, parent_b) - alpha * diff
+        high = np.maximum(parent_a, parent_b) + alpha * diff
 
-        child_a = self._repair(self.rng.uniform(low, high))
-        child_b = self._repair(self.rng.uniform(low, high))
-        return child_a, child_b
-
-    def _mutate(self, individual: np.ndarray, generation: int) -> np.ndarray:
-        mutated = individual.copy()
-        progress = generation / max(self.generations - 1, 1)
-        scale = (
-            self.mutation_sigma_start * (1.0 - progress)
-            + self.mutation_sigma_end * progress
+        child_a = self.rng.uniform(low, high)
+        child_b = self.rng.uniform(low, high)
+        return (
+            self._apply_frozen(child_a, anchor=anchor),
+            self._apply_frozen(child_b, anchor=anchor),
         )
 
-        mask = self.rng.random(self.num_genes) < self.mutation_rate
+    def _mutate(self, individual: np.ndarray, generation: int, anchor: np.ndarray) -> np.ndarray:
+        mutated = individual.copy()
+        progress = generation / max(self.generations - 1, 1)
+        scale = self.mutation_sigma * (1.0 - 0.5 * progress)
+
+        mask = (self.rng.random(self.num_genes) < self.mutation_rate) & self.active_mask
+        if not np.any(mask) and np.any(self.active_mask):
+            # Guarantee occasional movement on small active subspaces (e.g. 5-gene Stage 3)
+            active_indices = np.flatnonzero(self.active_mask)
+            if self.rng.random() < self.mutation_rate:
+                mask[int(self.rng.choice(active_indices))] = True
+
         noise = self.rng.normal(0.0, scale * self.span, size=self.num_genes)
         mutated[mask] += noise[mask]
-        return self._repair(mutated)
+        return self._apply_frozen(mutated, anchor=anchor)
 
     def _score_population(
         self,
         pop: np.ndarray,
         trainer: TrainerEnvironment,
         scenarios: Sequence[Scenario],
+        weights: FitnessWeights,
+        opponent_chromosome: Tuple[float, ...],
         executor: Optional[ProcessPoolExecutor],
     ) -> np.ndarray:
-        chrom_list = [ind.tolist() for ind in pop]
         if executor is not None and self.num_workers > 1:
+            chrom_list = [ind.tolist() for ind in pop]
             scores = list(executor.map(_eval_worker_chromosome, chrom_list))
             return np.asarray(scores, dtype=float)
 
         return np.asarray(
-            [evaluate_chromosome(ind, trainer, scenarios) for ind in pop],
+            [
+                evaluate_chromosome(
+                    ind,
+                    trainer,
+                    scenarios,
+                    weights=weights,
+                    opponent_chromosome=opponent_chromosome,
+                )
+                for ind in pop
+            ],
             dtype=float,
         )
 
@@ -589,10 +722,14 @@ class ChromosomeGA:
         self,
         trainer: TrainerEnvironment,
         scenarios: Sequence[Scenario],
-        checkpoint_path: str = "best_dion_chromosome_v3.json",
+        checkpoint_path: str = "best_dion_chromosome.json",
         resume_from: Optional[str] = None,
         trainer_settings: Optional[Dict[str, Any]] = None,
+        weights: FitnessWeights = FitnessWeights(),
+        opponent_chromosome: Optional[Sequence[float]] = None,
+        train_stage: str = "all",
     ) -> Tuple[np.ndarray, float]:
+        scenario_names = [getattr(s, "name", f"scenario_{i}") for i, s in enumerate(scenarios)]
         start_gen = 0
         pop = self.init_population()
         best_overall_chrom = pop[0].copy()
@@ -601,7 +738,9 @@ class ChromosomeGA:
         if resume_from:
             ckpt = _load_checkpoint(resume_from)
             if ckpt is not None:
-                start_gen, pop, best_overall_chrom, best_overall_fit = self._restore_state(ckpt)
+                start_gen, pop, best_overall_chrom, best_overall_fit = self._restore_state(
+                    ckpt, scenario_names
+                )
                 print(
                     f"Resumed from '{resume_from}' at generation {start_gen}/{self.generations} "
                     f"(best fitness so far: {best_overall_fit:.3f})."
@@ -615,13 +754,21 @@ class ChromosomeGA:
             return best_overall_chrom, best_overall_fit
 
         effective_settings = trainer_settings or _default_train_settings()
+        opp_chrom_tuple = tuple(
+            float(v)
+            for v in (
+                opponent_chromosome
+                if opponent_chromosome is not None
+                else DionController.DEFAULT_CHROMOSOME
+            )
+        )
 
         executor: Optional[ProcessPoolExecutor] = None
         if self.num_workers > 1:
             executor = ProcessPoolExecutor(
                 max_workers=self.num_workers,
                 initializer=_init_worker,
-                initargs=(scenarios, effective_settings),
+                initargs=(scenarios, effective_settings, weights, opp_chrom_tuple),
             )
 
         try:
@@ -631,11 +778,10 @@ class ChromosomeGA:
                     pop=pop,
                     trainer=trainer,
                     scenarios=scenarios,
+                    weights=weights,
+                    opponent_chromosome=opp_chrom_tuple,
                     executor=executor,
                 )
-
-                if gen == 0 and self.seed_chromosome is not None:
-                    print(f"Gen 00 Seed Baseline (pop[0]): {float(fitnesses[0]):6.2f}")
 
                 gen_best_idx = int(np.argmax(fitnesses))
                 gen_best_fit = float(fitnesses[gen_best_idx])
@@ -643,23 +789,16 @@ class ChromosomeGA:
                     best_overall_fit = gen_best_fit
                     best_overall_chrom = pop[gen_best_idx].copy()
 
-                # Keep top elites plus guarantee all-time best survives
                 elite_indices = np.argsort(fitnesses)[::-1][: self.elite_count]
-                next_pop: List[np.ndarray] = [best_overall_chrom.copy()]
-                for i in elite_indices:
-                    if len(next_pop) >= self.elite_count:
-                        break
-                    cand = pop[i].copy()
-                    if not np.allclose(cand, best_overall_chrom):
-                        next_pop.append(cand)
+                next_pop: List[np.ndarray] = [pop[i].copy() for i in elite_indices]
 
                 while len(next_pop) < self.pop_size:
                     p1 = self._tournament_select(pop, fitnesses)
                     p2 = self._tournament_select(pop, fitnesses)
-                    c1, c2 = self._crossover(p1, p2)
-                    next_pop.append(self._mutate(c1, gen))
+                    c1, c2 = self._crossover(p1, p2, anchor=best_overall_chrom)
+                    next_pop.append(self._mutate(c1, gen, anchor=best_overall_chrom))
                     if len(next_pop) < self.pop_size:
-                        next_pop.append(self._mutate(c2, gen))
+                        next_pop.append(self._mutate(c2, gen, anchor=best_overall_chrom))
 
                 pop = np.asarray(next_pop, dtype=float)
 
@@ -670,6 +809,9 @@ class ChromosomeGA:
                     best_fitness=best_overall_fit,
                     best_chromosome=best_overall_chrom,
                     population=pop,
+                    scenario_names=scenario_names,
+                    train_stage=train_stage,
+                    rng_state=self.rng.bit_generator.state,
                 )
 
                 elapsed = time.perf_counter() - gen_start
@@ -687,8 +829,14 @@ class ChromosomeGA:
         return best_overall_chrom, best_overall_fit
 
 
-def visualize_best(chromosome: Sequence[float], scenario: Scenario) -> None:
-    """Runs a single visual match with GraphicsType.Tkinter using the best evolved chromosome."""
+def visualize_best(
+    chromosome: Sequence[float],
+    scenario: Scenario,
+    opponent_chromosome: Optional[Sequence[float]] = None,
+) -> None:
+    """
+    Runs a single visual match with GraphicsType.Tkinter using the best evolved chromosome.
+    """
     vis_settings = {
         "perf_tracker": True,
         "graphics_type": GraphicsType.Tkinter,
@@ -697,10 +845,14 @@ def visualize_best(chromosome: Sequence[float], scenario: Scenario) -> None:
         "frequency": 30,
     }
     game = KesslerGame(settings=vis_settings)
-    controller = DionController(chromosome=chromosome)
+    candidate = DionController(chromosome=chromosome)
+    controllers = [candidate]
+    if _is_multi_ship(scenario):
+        opp = opponent_chromosome or DionController.DEFAULT_CHROMOSOME
+        controllers.append(DionController(chromosome=opp))
 
     pre = time.perf_counter()
-    score, _ = game.run(scenario=scenario, controllers=[controller])
+    score, _ = game.run(scenario=scenario, controllers=controllers)
 
     print("Scenario eval time: " + str(time.perf_counter() - pre))
     print(score.stop_reason)
@@ -714,18 +866,42 @@ def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train DionController with a Genetic Algorithm.")
     parser.add_argument(
         "--checkpoint",
-        default=os.environ.get("DION_CHECKPOINT_PATH", "best_dion_chromosome_v3.json"),
+        default=os.environ.get("DION_CHECKPOINT_PATH", "best_dion_chromosome.json"),
         help="Path to save per-generation checkpoint JSON.",
     )
     parser.add_argument(
         "--resume",
         default=os.environ.get("DION_RESUME_CHECKPOINT"),
-        help="Optional path to an existing checkpoint JSON to resume or migrate from.",
+        help="Optional path to an existing checkpoint JSON to resume/migrate from.",
     )
-    parser.add_argument("--pop-size", type=int, default=40, help="GA population size.")
-    parser.add_argument("--generations", type=int, default=40, help="Target total generations.")
-    parser.add_argument("--workers", type=int, default=None, help="Parallel worker processes.")
-    parser.add_argument("--seed", type=int, default=42, help="GA RNG seed.")
+    parser.add_argument(
+        "--train-stage",
+        choices=("all", "stage1", "stage2", "stage3", "stage23"),
+        default="all",
+        help="Subset of chromosome genes to evolve (others stay frozen at seed/resumed values).",
+    )
+    parser.add_argument(
+        "--scenarios",
+        choices=("auto", "all", "solo", "duel"),
+        default="auto",
+        help="Scenario suite ('auto' uses duel-only for stage3, solo+duel otherwise).",
+    )
+    parser.add_argument(
+        "--opponent-checkpoint",
+        default=None,
+        help="Optional checkpoint JSON for the Team 2 sparring opponent in duel scenarios.",
+    )
+    parser.add_argument("--pop-size", type=int, default=24, help="GA population size.")
+    parser.add_argument("--generations", type=int, default=25, help="Target total generations.")
+    parser.add_argument("--mutation-rate", type=float, default=0.20, help="Per-gene mutation probability.")
+    parser.add_argument("--mutation-sigma", type=float, default=0.15, help="Initial mutation scale (fraction of span).")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="Number of worker processes (defaults to CPU count, capped at pop-size).",
+    )
+    parser.add_argument("--seed", type=int, default=42, help="Base RNG seed for GA and scenarios.")
     parser.add_argument(
         "--visualize",
         action="store_true",
@@ -735,21 +911,39 @@ def _parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
-    for env_var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
-        os.environ.setdefault(env_var, "1")
-
+    _validate_controller_schema()
     args = _parse_args()
+
+    scenario_mode = (
+        ("duel" if args.train_stage == "stage3" else "all")
+        if args.scenarios == "auto"
+        else args.scenarios
+    )
+    active_mask = _build_active_mask(args.train_stage)
+    opponent_chrom = (
+        _load_chromosome_from_file(args.opponent_checkpoint)
+        if args.opponent_checkpoint
+        else DionController.DEFAULT_CHROMOSOME
+    )
 
     train_settings = _default_train_settings()
     trainer = TrainerEnvironment(settings=train_settings)
-    scenarios = build_training_scenarios()
+    scenarios = build_training_scenarios(base_seed=args.seed, mode=scenario_mode)
+
+    print(
+        f"Training stage='{args.train_stage}' ({int(np.sum(active_mask))}/{len(active_mask)} active genes) "
+        f"| Scenarios ({scenario_mode}): {[s.name for s in scenarios]}"
+    )
 
     ga = ChromosomeGA(
         bounds=DionController.GA_PARAM_BOUNDS,
         param_names=DionController.GA_PARAM_NAMES,
         seed_chromosome=DionController.DEFAULT_CHROMOSOME,
+        active_mask=active_mask,
         pop_size=args.pop_size,
         generations=args.generations,
+        mutation_rate=args.mutation_rate,
+        mutation_sigma=args.mutation_sigma,
         rng_seed=args.seed,
         num_workers=args.workers,
     )
@@ -760,6 +954,8 @@ def main() -> None:
         checkpoint_path=args.checkpoint,
         resume_from=args.resume,
         trainer_settings=train_settings,
+        opponent_chromosome=opponent_chrom,
+        train_stage=args.train_stage,
     )
 
     print("\n=== GA Optimization Complete ===")
@@ -768,7 +964,7 @@ def main() -> None:
         print(f"  {name}: {val:.4f}")
 
     if args.visualize:
-        visualize_best(best_chrom, scenarios[0])
+        visualize_best(best_chrom, scenarios[-1], opponent_chromosome=opponent_chrom)
 
 
 if __name__ == "__main__":

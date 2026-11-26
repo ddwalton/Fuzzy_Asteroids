@@ -765,27 +765,37 @@ class DionController(KesslerController):
         active_mines = getattr(game_state, "mines", ())
         still_active: List[Dict[str, Any]] = []
         just_detonated: List[Dict[str, float]] = []
+        used_mine_indices = set()
 
         for om in self._owned_mines:
-            matched = False
-            for m in active_mines:
+            match_r_sq = 36.0 if om["seen"] else 400.0  # 20 px tolerance on spawn tick
+            best_idx = -1
+            best_d_sq = match_r_sq
+
+            for m_idx, m in enumerate(active_mines):
+                if m_idx in used_mine_indices:
+                    continue
                 mdx = (m.position[0] - om["x"] + half_W) % W - half_W
                 mdy = (m.position[1] - om["y"] + half_H) % H - half_H
-                if mdx * mdx + mdy * mdy <= 36.0:
-                    matched = True
-                    om["seen"] = True
-                    om["blast_radius"] = float(getattr(m, "blast_radius", om["blast_radius"]))
-                    break
+                d_sq = mdx * mdx + mdy * mdy
+                if d_sq <= best_d_sq:
+                    best_d_sq = d_sq
+                    best_idx = m_idx
 
             age = sim_time - om["drop_time"]
-            if matched:
+            if best_idx >= 0:
+                used_mine_indices.add(best_idx)
+                m = active_mines[best_idx]
+                om["x"] = float(m.position[0])
+                om["y"] = float(m.position[1])
+                om["seen"] = True
+                om["blast_radius"] = float(getattr(m, "blast_radius", om["blast_radius"]))
                 still_active.append(om)
             elif om["seen"] or age >= 2.75:
                 det = {"x": om["x"], "y": om["y"], "t": sim_time, "blast_radius": om["blast_radius"]}
                 just_detonated.append(det)
                 self._recent_detonations.append(det)
             elif age < 0.25:
-                # Allow 1-tick spawn delay before matching
                 still_active.append(om)
 
         self._owned_mines = still_active
@@ -805,6 +815,7 @@ class DionController(KesslerController):
         stalk_x, stalk_y = 0.0, 0.0
         repel_x, repel_y = 0.0, 0.0
         live_enemies: List[Tuple[float, float]] = []
+        detonation_targets: List[Tuple[float, float]] = []
         curr_enemy_state: Dict[Any, Tuple[int, bool, float, float, float]] = {}
 
         for idx, other in enumerate(ships):
@@ -823,7 +834,7 @@ class DionController(KesslerController):
                 ):
                     continue
 
-            key = other_id if other_id is not None else idx
+            key = other_id if other_id is not None else (other_team if other_team is not None else idx)
             ox, oy = float(other.position[0]), float(other.position[1])
             ovx, ovy = float(other.velocity[0]), float(other.velocity[1])
             orad = float(getattr(other, "radius", 20.0))
@@ -837,16 +848,21 @@ class DionController(KesslerController):
             prev = self._prev_enemy_state.get(key)
             if prev is not None:
                 prev_lives, prev_respawn, prev_x, prev_y, prev_rad = prev
-                lost_life = ((lives < prev_lives) or (not alive and prev_lives > 0)) or (
-                    respawning and not prev_respawn
+                lost_life = (
+                    (lives < prev_lives)
+                    or (not alive and prev_lives > 0)
+                    or (respawning and not prev_respawn and prev_lives > 0)
                 )
-                if lost_life and self._was_killed_by_our_mine(prev_x, prev_y, prev_rad, W, H):
-                    self.confirmed_mine_kills += 1
+                if lost_life:
+                    detonation_targets.append((prev_x, prev_y))
+                    if self._was_killed_by_our_mine(prev_x, prev_y, prev_rad, W, H):
+                        self.confirmed_mine_kills += 1
 
             if not alive or lives <= 0 or respawning:
                 continue
 
             live_enemies.append((ox, oy))
+            detonation_targets.append((ox, oy))
 
             # Predicted trap displacement at t = tau
             pred_x = (ox + ovx * tau) % W
@@ -875,21 +891,23 @@ class DionController(KesslerController):
         for key, prev in self._prev_enemy_state.items():
             if key not in curr_enemy_state:
                 prev_lives, _, prev_x, prev_y, prev_rad = prev
-                if prev_lives > 0 and self._was_killed_by_our_mine(prev_x, prev_y, prev_rad, W, H):
-                    self.confirmed_mine_kills += 1
+                if prev_lives > 0:
+                    detonation_targets.append((prev_x, prev_y))
+                    if self._was_killed_by_our_mine(prev_x, prev_y, prev_rad, W, H):
+                        self.confirmed_mine_kills += 1
 
         self._prev_enemy_state = curr_enemy_state
 
-        # Dense shaping: reward detonations that happen close to a live enemy
+        # Dense shaping: reward detonations close to live or just-killed enemies
         for det in just_detonated:
-            if not live_enemies:
+            if not detonation_targets:
                 continue
             min_det_d = min(
                 math.hypot(
                     (ex - det["x"] + half_W) % W - half_W,
                     (ey - det["y"] + half_H) % H - half_H,
                 )
-                for ex, ey in live_enemies
+                for ex, ey in detonation_targets
             )
             if min_det_d < 320.0:
                 self.mine_proximity_score += max(0.0, 1.0 - min_det_d / 320.0)
@@ -947,92 +965,99 @@ class DionController(KesslerController):
                 _clamp(float(self.nearby_asteroids), 0.0, 8.0),
             )
         )
-
-        (pvp_mine_val,) = self._pvp_mine_fis.compute(
-            (
-                _clamp(self.enemy_trap_dist, 0.0, 450.0),
-                threat_level,
-            )
-        )
-
-        mine_cmd = (mine_val >= 0.5) or (pvp_mine_val >= 0.5)
-
         self._ast_mine_cmd = mine_val >= 0.5
-        self._pvp_mine_cmd = pvp_mine_val >= 0.5
-        mine_cmd = self._ast_mine_cmd or self._pvp_mine_cmd
 
+        if self.has_live_enemy:
+            (pvp_mine_val,) = self._pvp_mine_fis.compute(
+                (
+                    _clamp(self.enemy_trap_dist, 0.0, 450.0),
+                    threat_level,
+                )
+            )
+            self._pvp_mine_cmd = pvp_mine_val >= 0.5
+        else:
+            self._pvp_mine_cmd = False
+
+        mine_cmd = self._ast_mine_cmd or self._pvp_mine_cmd
         return aim_turn, fire_cmd, evade_turn, thrust_cmd, mine_cmd, threat_level
 
     def compute_aim_intercept(self, ship_state, game_state, bullet_speed: float = 800.0):
-        asteroids = game_state.asteroids
+        asteroids = game_state.asteroids if hasattr(game_state, "asteroids") else game_state["asteroids"]
         if not asteroids:
+            self.closest_asteroid = None
             return 4.0, 0.0
 
-        closest_asteroid = self.closest_asteroid
-        min_dist = self.target_dist
+        # Read fresh ship state directly (supports both object attributes and dicts)
+        ship_pos = ship_state.position if hasattr(ship_state, "position") else ship_state["position"]
+        ship_vel = ship_state.velocity if hasattr(ship_state, "velocity") else ship_state["velocity"]
+        heading_deg = ship_state.heading if hasattr(ship_state, "heading") else ship_state["heading"]
 
-        if closest_asteroid is None:
-            ship_pos_x = float(self.ship_pos[0])
-            ship_pos_y = float(self.ship_pos[1])
-            min_dist = float("inf")
-            best_dx = 0.0
-            best_dy = 0.0
-            for a in asteroids:
-                pos = a.position
-                dx = pos[0] - ship_pos_x
-                dy = pos[1] - ship_pos_y
-                curr_dist = math.hypot(dx, dy)
-                if curr_dist < min_dist:
-                    min_dist = curr_dist
-                    closest_asteroid = a
-                    best_dx = dx
-                    best_dy = dy
-            self.closest_asteroid = closest_asteroid
-            self.target_dist = min_dist
-            self.target_r0 = np.array([best_dx, best_dy], dtype=float)
+        ship_pos_x, ship_pos_y = float(ship_pos[0]), float(ship_pos[1])
+        ship_vel_x, ship_vel_y = float(ship_vel[0]), float(ship_vel[1])
+        heading_rad = math.radians(float(heading_deg))
 
-        r0_x = float(self.target_r0[0])
-        r0_y = float(self.target_r0[1])
-        ast_vx, ast_vy = closest_asteroid.velocity
+        # Always recompute closest asteroid fresh with unwrapped Euclidean distance
+        closest_asteroid = None
+        min_dist = float("inf")
+        best_dx = 0.0
+        best_dy = 0.0
 
-        asteroid_ship_theta = math.atan2(-r0_y, -r0_x)
-        asteroid_direction = math.atan2(ast_vy, ast_vx)
-        cos_my_theta2 = math.cos(asteroid_ship_theta - asteroid_direction)
+        for a in asteroids:
+            pos = a.position if hasattr(a, "position") else a["position"]
+            dx = float(pos[0]) - ship_pos_x
+            dy = float(pos[1]) - ship_pos_y
+            curr_dist = math.hypot(dx, dy)
+            if curr_dist < min_dist:
+                min_dist = curr_dist
+                closest_asteroid = a
+                best_dx = dx
+                best_dy = dy
 
-        asteroid_vel_sq = ast_vx * ast_vx + ast_vy * ast_vy
-        asteroid_vel = math.sqrt(asteroid_vel_sq)
-        denom = 2.0 * (asteroid_vel_sq - bullet_speed * bullet_speed)
-        b_term = 2.0 * min_dist * asteroid_vel * cos_my_theta2
-        targ_det = b_term * b_term - (2.0 * denom * (min_dist * min_dist))
+        # Keep cached fields updated for downstream helpers, without reading stale values
+        self.closest_asteroid = closest_asteroid
+        self.target_dist = min_dist
+        self.target_r0 = np.array([best_dx, best_dy], dtype=float)
 
-        two_pi = 2.0 * math.pi
-        if targ_det < 0.0 or abs(denom) < 1e-6:
-            my_theta1 = math.atan2(r0_y, r0_x)
-            theta_delta = (my_theta1 - self.heading_rad + math.pi) % two_pi - math.pi
-            bt = min_dist / bullet_speed
-            return (bt if bt < 4.0 else 4.0), theta_delta
-
-        sqrt_det = math.sqrt(targ_det)
-        intrcpt1 = (b_term + sqrt_det) / denom
-        intrcpt2 = (b_term - sqrt_det) / denom
-
-        if intrcpt1 > intrcpt2:
-            bullet_time = intrcpt2 if intrcpt2 >= 0.0 else intrcpt1
-        else:
-            bullet_time = intrcpt1 if intrcpt1 >= 0.0 else intrcpt2
-
-        if bullet_time < 0.0:
-            bullet_time = min_dist / bullet_speed
+        vel = closest_asteroid.velocity if hasattr(closest_asteroid, "velocity") else closest_asteroid["velocity"]
+        ast_vx, ast_vy = float(vel[0]), float(vel[1])
 
         dt = 1.0 / 30.0
-        bt_dt = bullet_time + dt
-        rel_intrcpt_x = r0_x + ast_vx * bt_dt - float(self.ship_vel[0]) * dt
-        rel_intrcpt_y = r0_y + ast_vy * bt_dt - float(self.ship_vel[1]) * dt
+        # Advance relative position by 1 tick to match next-frame bullet spawn
+        r0_x = best_dx + (ast_vx - ship_vel_x) * dt
+        r0_y = best_dy + (ast_vy - ship_vel_y) * dt
+
+        r0_sq = r0_x * r0_x + r0_y * r0_y
+        a_term = (ast_vx * ast_vx + ast_vy * ast_vy) - (bullet_speed * bullet_speed)
+        b_term = 2.0 * (r0_x * ast_vx + r0_y * ast_vy)
+        disc = b_term * b_term - 4.0 * a_term * r0_sq
+
+        two_pi = 2.0 * math.pi
+        if disc < 0.0 or abs(a_term) < 1e-6:
+            my_theta1 = math.atan2(r0_y, r0_x)
+            theta_delta = (my_theta1 - heading_rad + math.pi) % two_pi - math.pi
+            bt = math.sqrt(r0_sq) / bullet_speed
+            return min(bt, 4.0), theta_delta
+
+        sqrt_disc = math.sqrt(disc)
+        denom = 2.0 * a_term
+        t1 = (-b_term + sqrt_disc) / denom
+        t2 = (-b_term - sqrt_disc) / denom
+
+        if t1 > t2:
+            bullet_time = t2 if t2 >= 0.0 else t1
+        else:
+            bullet_time = t1 if t1 >= 0.0 else t2
+
+        if bullet_time < 0.0:
+            bullet_time = math.sqrt(r0_sq) / bullet_speed
+
+        rel_intrcpt_x = r0_x + ast_vx * bullet_time
+        rel_intrcpt_y = r0_y + ast_vy * bullet_time
 
         my_theta1 = math.atan2(rel_intrcpt_y, rel_intrcpt_x)
-        theta_delta = (my_theta1 - self.heading_rad + math.pi) % two_pi - math.pi
+        theta_delta = (my_theta1 - heading_rad + math.pi) % two_pi - math.pi
 
-        return bullet_time, theta_delta
+        return min(bullet_time, 4.0), theta_delta
 
     def has_opportunistic_shot(
         self,
@@ -1041,11 +1066,12 @@ class DionController(KesslerController):
         bullet_speed: float = 800.0,
         max_time: float = 1.2,
     ) -> bool:
-        """True if firing along current heading will hit any asteroid within max_time."""
+        """True if firing along current heading will hit any asteroid within max_time inside map bounds."""
         asteroids = game_state.asteroids
         if not asteroids:
             return False
 
+        W, H = game_state.map_size
         vb_x = float(forward_vec[0]) * bullet_speed
         vb_y = float(forward_vec[1]) * bullet_speed
         ship_x = float(self.ship_pos[0])
@@ -1053,6 +1079,8 @@ class DionController(KesslerController):
         ship_vx = float(self.ship_vel[0])
         ship_vy = float(self.ship_vel[1])
         dt = 1.0 / 30.0
+        spawn_x = ship_x + ship_vx * dt
+        spawn_y = ship_y + ship_vy * dt
 
         for ast in asteroids:
             pos = ast.position
@@ -1068,6 +1096,10 @@ class DionController(KesslerController):
 
             t_hit = -(r0_x * vr_x + r0_y * vr_y) / vr_sq
             if 0.0 <= t_hit <= max_time:
+                bx = spawn_x + vb_x * t_hit
+                by = spawn_y + vb_y * t_hit
+                if not (0.0 <= bx <= W and 0.0 <= by <= H):
+                    continue
                 mx = r0_x + vr_x * t_hit
                 my = r0_y + vr_y * t_hit
                 thresh = ast.radius * 0.85
@@ -1229,8 +1261,15 @@ class DionController(KesslerController):
         for ast in game_state.asteroids:
             pos = ast.position
             vel = ast.velocity
-            dx = (pos[0] - ship_x + half_W) % W - half_W
-            dy = (pos[1] - ship_y + half_H) % H - half_H
+            raw_dx = pos[0] - ship_x
+            raw_dy = pos[1] - ship_y
+            is_direct = abs(raw_dx) < half_W and abs(raw_dy) < half_H
+            if is_direct:
+                dx = raw_dx
+                dy = raw_dy
+            else:
+                dx = (raw_dx + half_W) % W - half_W
+                dy = (raw_dy + half_H) % H - half_H
             r0_sq = dx * dx + dy * dy
             curr_dist = math.sqrt(r0_sq)
 
@@ -1286,18 +1325,21 @@ class DionController(KesslerController):
                 min_t_cpa = t_threat
 
             in_repel_window = d_cpa < repel_d_thresh and t_threat < repel_t_thresh
+
+            # Non-toroidal target scoring & cached displacement for compute_aim_intercept
+            raw_dist = curr_dist if is_direct else math.hypot(raw_dx, raw_dy)
             threat_bonus = 0.0
-            if in_repel_window:
+            if in_repel_window and is_direct:
                 threat_bonus = threat_target_weight / (t_threat + time_damping)
                 if d_cpa <= 0.0:
                     threat_bonus *= 1.5
-            target_score = (1.0 / (curr_dist + 1.0)) + threat_bonus
+            target_score = (1.0 / (raw_dist + 1.0)) + threat_bonus
             if target_score > best_target_score:
                 best_target_score = target_score
                 best_target = ast
-                best_target_dist = curr_dist
-                best_r0_x = dx
-                best_r0_y = dy
+                best_target_dist = raw_dist
+                best_r0_x = raw_dx
+                best_r0_y = raw_dy
 
             if in_repel_window or d_cpa <= 0.0:
                 v_norm = math.sqrt(v_rel_sq)
@@ -1470,7 +1512,7 @@ class DionController(KesslerController):
             fire_cmd,
             self.evade_turn_rate,
             thrust_cmd,
-            mine_cmd,
+            _,
             self.threat_level,
         ) = self.evaluate_fis_tree()
 
@@ -1494,7 +1536,7 @@ class DionController(KesslerController):
                 0.0,
                 1.0,
             )
-            * lateral_turn_need 
+            * lateral_turn_need
         )
 
         scaled_aim_turn = self.aim_turn_rate * self._aim_turn_scale
@@ -1506,7 +1548,7 @@ class DionController(KesslerController):
         turn_lo, turn_hi = ship_state.turn_rate_range
         self.turn_rate = _clamp(blended_turn_rate, turn_lo, turn_hi)
 
-        # Thrust: evasion > low-threat enemy stalking (along current nose/tail axis) > braking
+        # Thrust: evasion > low-threat enemy standoff/stalking > braking
         thrust_lo, thrust_hi = ship_state.thrust_range
         active_thrust = (thrust_cmd * 1.2) if (evasion_blend > 0.0 and repel_norm > 1e-6) else 0.0
         svx, svy = float(self.ship_vel[0]), float(self.ship_vel[1])
@@ -1518,8 +1560,11 @@ class DionController(KesslerController):
         enemy_repel_norm = math.hypot(float(enemy_repel_vec[0]), float(enemy_repel_vec[1]))
         enemy_repel_thrust = 0.0
         if enemy_repel_norm > 1e-6:
-            er_long = (float(enemy_repel_vec[0]) * fx + float(enemy_repel_vec[1]) * fy) / enemy_repel_norm
-            enemy_repel_thrust = (1.0 - evasion_blend) * er_long * thrust_hi
+            er_long = (
+                float(enemy_repel_vec[0]) * fx + float(enemy_repel_vec[1]) * fy
+            ) / enemy_repel_norm
+            push_scale = _clamp(enemy_repel_norm / 0.08, 0.0, 1.0)
+            enemy_repel_thrust = (1.0 - evasion_blend) * push_scale * er_long * thrust_hi
 
         stalk_thrust = 0.0
         if (
@@ -1533,7 +1578,11 @@ class DionController(KesslerController):
 
         braking_gain = max(self.braking_gain, 0.0)
         braking_thrust = -braking_gain * forward_speed * (1.0 - evasion_blend)
-        self.thrust = _clamp(active_thrust + stalk_thrust + braking_thrust, thrust_lo, thrust_hi)
+        self.thrust = _clamp(
+            active_thrust + enemy_repel_thrust + stalk_thrust + braking_thrust,
+            thrust_lo,
+            thrust_hi,
+        )
 
         opportunistic = (
             self.has_opportunistic_shot(game_state, forward_vec)
@@ -1545,7 +1594,6 @@ class DionController(KesslerController):
         )
 
         ship_speed = math.hypot(svx, svy)
-
         can_drop_mine = ship_state.mine_cooldown <= 0.0 and ship_state.mines_remaining > 0
 
         self.drop_mine = bool(

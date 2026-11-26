@@ -21,24 +21,30 @@ def build_threat_fis_rules(d_var, t_var, threat_out):
 
 def build_aim_fis_rules(theta_var, btime_var, turn_out, fire_out):
     """
-    Node 2 (Independent Leaf): 5-set heading tracking (NL, NS, Z, PS, PL)
-    decoupled from the firing gate so mid-range bullet_time never attenuates
-    turn_out["Z"]. Only fires within the Z cone and short intercept window (S);
-    off-axis opportunistic shots are handled analytically in the controller.
+    Node 2: Closest baseline equivalent using 5 heading sets (NL, NS, Z, PS, PL)
+    and 2 bullet_time sets (S, L).
     """
     return (
-        # Heading tracking (independent of intercept time)
+        # Heading tracking (matches baseline 1-to-1 mapping across all bullet times)
         ctrl.Rule(theta_var["NL"], turn_out["NL"]),
         ctrl.Rule(theta_var["NS"], turn_out["NS"]),
         ctrl.Rule(theta_var["Z"], turn_out["Z"]),
         ctrl.Rule(theta_var["PS"], turn_out["PS"]),
         ctrl.Rule(theta_var["PL"], turn_out["PL"]),
 
-        # Firing gate: always fire when locked on (Z); widen to NS/PS when close (S)
-        ctrl.Rule(theta_var["Z"], fire_out["Y"]),
-        ctrl.Rule((theta_var["NS"] | theta_var["PS"]) & btime_var["S"], fire_out["Y"]),
-        ctrl.Rule((theta_var["NS"] | theta_var["PS"]) & btime_var["L"], fire_out["N"]),
-        ctrl.Rule(theta_var["NL"] | theta_var["PL"], fire_out["N"]),
+        # Long intercept time (L): fire only in the innermost cone (Z)
+        ctrl.Rule(btime_var["L"] & theta_var["NL"], fire_out["N"]),
+        ctrl.Rule(btime_var["L"] & theta_var["NS"], fire_out["N"]),
+        ctrl.Rule(btime_var["L"] & theta_var["Z"], fire_out["Y"]),
+        ctrl.Rule(btime_var["L"] & theta_var["PS"], fire_out["N"]),
+        ctrl.Rule(btime_var["L"] & theta_var["PL"], fire_out["N"]),
+
+        # Short / point-blank intercept time (S): fire across all heading errors
+        ctrl.Rule(btime_var["S"] & theta_var["NL"], fire_out["Y"]),
+        ctrl.Rule(btime_var["S"] & theta_var["NS"], fire_out["Y"]),
+        ctrl.Rule(btime_var["S"] & theta_var["Z"], fire_out["Y"]),
+        ctrl.Rule(btime_var["S"] & theta_var["PS"], fire_out["Y"]),
+        ctrl.Rule(btime_var["S"] & theta_var["PL"], fire_out["Y"]),
     )
 
 
