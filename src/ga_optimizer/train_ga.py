@@ -35,10 +35,10 @@ from dion_controller import DionController
 
 @dataclass(frozen=True)
 class FitnessWeights:
-    accuracy_weight: float = 5.0
-    death_penalty: float = 10.0
+    accuracy_weight: float = 25.0
+    death_penalty: float = 50.0
     clear_bonus_weight: float = 10.0
-    enemy_death_bonus: float = 8.0
+    enemy_death_bonus: float = 25.0
     score_margin_weight: float = 0.5
 
 
@@ -358,6 +358,65 @@ def _eval_worker_chromosome(chromosome: List[float]) -> float:
         opponent_chromosome=_WORKER_OPPONENT_CHROM,
     )
 
+def _generate_asteroid_states(
+    rng: np.random.Generator,
+    num_asteroids: int,
+    map_size: Tuple[int, int],
+    ship_states: Sequence[Dict[str, Any]],
+    speed_range: Tuple[float, float] = (45.0, 130.0),
+    min_ship_clearance: float = 140.0,
+) -> List[Dict[str, Any]]:
+    W, H = float(map_size[0]), float(map_size[1])
+    ship_positions = [s["position"] for s in ship_states]
+    asteroids: List[Dict[str, Any]] = []
+
+    for _ in range(num_asteroids):
+        for _attempt in range(50):
+            x = float(rng.uniform(0.0, W))
+            y = float(rng.uniform(0.0, H))
+            if all(
+                np.hypot((x - sx + W * 0.5) % W - W * 0.5, (y - sy + H * 0.5) % H - H * 0.5)
+                >= min_ship_clearance
+                for sx, sy in ship_positions
+            ):
+                break
+        asteroids.append(
+            {
+                "position": (x, y),
+                "angle": float(rng.uniform(0.0, 360.0)),
+                "speed": float(rng.uniform(speed_range[0], speed_range[1])),
+                "size": int(rng.integers(2, 5)),  # Sizes 2-4 split on hit
+            }
+        )
+    return asteroids
+
+
+def _make_seeded_scenario(
+    seed: int,
+    name: str,
+    num_asteroids: int,
+    ship_states: List[Dict[str, Any]],
+    map_size: Tuple[int, int] = (1000, 800),
+    time_limit: float = 30.0,
+    speed_range: Tuple[float, float] = (45.0, 130.0),
+) -> Scenario:
+    rng = np.random.default_rng(seed)
+    asteroid_states = _generate_asteroid_states(
+        rng=rng,
+        num_asteroids=num_asteroids,
+        map_size=map_size,
+        ship_states=ship_states,
+        speed_range=speed_range,
+    )
+    return Scenario(
+        name=name,
+        asteroid_states=asteroid_states,
+        ship_states=ship_states,
+        map_size=map_size,
+        time_limit=time_limit,
+        ammo_limit_multiplier=0,
+        stop_if_no_ammo=False,
+    )
 
 def _save_checkpoint(
     checkpoint_path: str,
@@ -529,22 +588,33 @@ class ChromosomeGA:
 
     def init_population(self, anchor: Optional[np.ndarray] = None) -> np.ndarray:
         ref = anchor if anchor is not None else self.seed_chromosome
-        pop = self.rng.uniform(self.lower, self.upper, size=(self.pop_size, self.num_genes))
+        if ref is None or len(ref) != self.num_genes:
+            pop = self.rng.uniform(self.lower, self.upper, size=(self.pop_size, self.num_genes))
+            return np.asarray([self._repair(ind) for ind in pop], dtype=float)
 
-        if ref is not None and len(ref) == self.num_genes:
-            ref_clean = self._repair(ref)
-            pop[0] = ref_clean.copy()
-            # Warm-start half the population near the converged seed on active genes
-            n_local = max(0, (self.pop_size - 1) // 2)
-            for i in range(1, 1 + n_local):
-                cand = ref_clean.copy()
-                noise = self.rng.normal(0.0, self.mutation_sigma * self.span, size=self.num_genes)
-                cand[self.active_mask] += noise[self.active_mask]
-                pop[i] = self._apply_frozen(cand, anchor=ref_clean)
-            for i in range(1 + n_local, self.pop_size):
-                pop[i] = self._apply_frozen(pop[i], anchor=ref_clean)
-        else:
-            pop = np.asarray([self._repair(ind) for ind in pop], dtype=float)
+        ref_clean = self._repair(ref)
+        pop = np.empty((self.pop_size, self.num_genes), dtype=float)
+        pop[0] = ref_clean.copy()
+
+        active_idx = np.flatnonzero(self.active_mask)
+        if len(active_idx) == 0:
+            pop[:] = ref_clean
+            return pop
+
+        n_fine = max(1, (self.pop_size - 1) // 2)
+        for i in range(1, self.pop_size):
+            cand = ref_clean.copy()
+            if i <= n_fine:
+                # Fine local neighbors: perturb only 1-2 active genes with small sigma
+                k = int(self.rng.integers(1, min(3, len(active_idx)) + 1))
+                sigma = 0.04
+            else:
+                # Medium exploration: perturb 2-4 active genes with moderate sigma
+                k = int(self.rng.integers(2, min(5, len(active_idx)) + 1))
+                sigma = 0.10
+            chosen = self.rng.choice(active_idx, size=k, replace=False)
+            cand[chosen] += self.rng.normal(0.0, sigma * self.span[chosen])
+            pop[i] = self._apply_frozen(cand, anchor=ref_clean)
 
         return pop
 
@@ -581,13 +651,32 @@ class ChromosomeGA:
         self,
         checkpoint: Dict[str, Any],
         scenario_names: Sequence[str],
+        train_stage: Optional[str] = None,
+        trainable_param_names: Optional[Sequence[str]] = None,
+        warm_start: bool = False,
     ) -> Tuple[int, np.ndarray, np.ndarray, float]:
         """
         Restores GA state from a checkpoint. Automatically migrates older stage checkpoints
-        (e.g., 17-gene or 31-gene) into the current 36-gene schema.
+        (e.g., 17-gene or 31-gene) into the current 36-gene schema, and warm-starts a fresh
+        diverse population whenever the training stage or trainable gene set changes.
         """
         saved_names = checkpoint.get("param_names")
         exact_schema = saved_names is None or list(saved_names) == list(self.param_names)
+
+        saved_stage = checkpoint.get("train_stage")
+        same_stage = (
+            train_stage is None
+            or saved_stage is None
+            or saved_stage == train_stage
+        )
+
+        saved_trainable = checkpoint.get("trainable_param_names")
+        same_trainable = (
+            trainable_param_names is None
+            or saved_trainable is None
+            or set(saved_trainable) == set(trainable_param_names)
+        )
+
         saved_scenarios = checkpoint.get("scenario_names")
         same_scenarios = saved_scenarios is None or list(saved_scenarios) == list(scenario_names)
 
@@ -611,7 +700,16 @@ class ChromosomeGA:
                 f"Initialized new genes from defaults/bounds: {added}"
             )
             pop = self.init_population(anchor=best_chrom)
-            # Re-evaluate from generation 0 because chromosome/scenario space changed
+            # Re-evaluate from generation 0 because chromosome space changed
+            return 0, pop, best_chrom, -float("inf")
+
+        if warm_start or not same_stage or not same_trainable:
+            print(
+                f"Stage/trainable-set transition ({saved_stage} -> {train_stage}, "
+                f"warm_start={warm_start}): warm-starting fresh population around checkpoint best "
+                "and resetting generation counter and fitness baseline."
+            )
+            pop = self.init_population(anchor=best_chrom)
             return 0, pop, best_chrom, -float("inf")
 
         rng_state = checkpoint.get("rng_state")
@@ -641,6 +739,21 @@ class ChromosomeGA:
                     [self._apply_frozen(ind, anchor=best_chrom) for ind in restored_pop],
                     dtype=float,
                 )
+                # Catch legacy checkpoints (no stage metadata) whose rows collapse to
+                # identical clones once the previous stage's genes are frozen.
+                is_collapsed = (
+                    restored_pop.shape[0] > 1
+                    and float(np.max(np.ptp(restored_pop, axis=0))) <= 1e-12
+                )
+                if is_collapsed:
+                    print(
+                        "Restored population has zero diversity on active genes "
+                        "(likely a stage transition from a legacy checkpoint) — "
+                        "warm-starting fresh population from generation 0."
+                    )
+                    pop = self.init_population(anchor=best_chrom)
+                    return 0, pop, best_chrom, -float("inf")
+
                 if restored_pop.shape[0] > self.pop_size:
                     restored_pop = restored_pop[: self.pop_size]
                 elif restored_pop.shape[0] < self.pop_size:
@@ -649,7 +762,7 @@ class ChromosomeGA:
                 return start_gen, restored_pop, best_chrom, best_fit
 
         pop = self.init_population(anchor=best_chrom)
-        return start_gen, pop, best_chrom, best_fit
+        return 0, pop, best_chrom, -float("inf")
 
     def _tournament_select(self, pop: np.ndarray, fitnesses: np.ndarray) -> np.ndarray:
         idx = self.rng.integers(0, len(pop), size=self.tournament_size)
@@ -662,7 +775,7 @@ class ChromosomeGA:
         if self.rng.random() > self.crossover_rate:
             return parent_a.copy(), parent_b.copy()
 
-        alpha = 0.3
+        alpha = 0.05
         diff = np.abs(parent_a - parent_b)
         low = np.minimum(parent_a, parent_b) - alpha * diff
         high = np.maximum(parent_a, parent_b) + alpha * diff
@@ -763,6 +876,14 @@ class ChromosomeGA:
             )
         )
 
+        s_check_1 = evaluate_chromosome(best_overall_chrom, trainer, scenarios[:1], weights, opp_chrom_tuple)
+        s_check_2 = evaluate_chromosome(best_overall_chrom, trainer, scenarios[:1], weights, opp_chrom_tuple)
+        if abs(s_check_1 - s_check_2) > 1e-6:
+            raise RuntimeError(
+                f"Non-deterministic scenario evaluation detected ({s_check_1:.4f} vs {s_check_2:.4f}). "
+                "Pass explicit asteroid_states instead of num_asteroids."
+            )
+
         executor: Optional[ProcessPoolExecutor] = None
         if self.num_workers > 1:
             executor = ProcessPoolExecutor(
@@ -791,6 +912,27 @@ class ChromosomeGA:
 
                 elite_indices = np.argsort(fitnesses)[::-1][: self.elite_count]
                 next_pop: List[np.ndarray] = [pop[i].copy() for i in elite_indices]
+                
+                # Local hill-climbing: perturb 1-2 active genes around elites with decaying small step
+                active_idx = np.flatnonzero(self.active_mask)
+                progress = gen / max(self.generations - 1, 1)
+                local_sigma = 0.05 * (1.0 - 0.7 * progress)  # 0.05 -> 0.015
+                n_local_slots = min(max(4, self.pop_size // 4), self.pop_size - len(next_pop))
+                if len(active_idx) > 0:
+                    for k in range(n_local_slots):
+                        base = pop[elite_indices[k % len(elite_indices)]].copy()
+                        n_pick = int(self.rng.integers(1, min(3, len(active_idx)) + 1))
+                        chosen = self.rng.choice(active_idx, size=n_pick, replace=False)
+                        base[chosen] += self.rng.normal(0.0, local_sigma * self.span[chosen])
+                        next_pop.append(self._apply_frozen(base, anchor=best_overall_chrom))
+
+                while len(next_pop) < self.pop_size:
+                    p1 = self._tournament_select(pop, fitnesses)
+                    p2 = self._tournament_select(pop, fitnesses)
+                    c1, c2 = self._crossover(p1, p2, anchor=best_overall_chrom)
+                    next_pop.append(self._mutate(c1, gen, anchor=best_overall_chrom))
+                    if len(next_pop) < self.pop_size:
+                        next_pop.append(self._mutate(c2, gen, anchor=best_overall_chrom))
 
                 while len(next_pop) < self.pop_size:
                     p1 = self._tournament_select(pop, fitnesses)

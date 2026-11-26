@@ -1,8 +1,3 @@
-# -*- coding: utf-8 -*-
-# Copyright © 2022 Thales. All Rights Reserved.
-# NOTICE: This file is subject to the license agreement defined in file 'LICENSE', which is part of
-# this source code package.
-
 from kesslergame import KesslerController
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -262,9 +257,9 @@ class DionController(KesslerController):
         (1.0, 50.0),   # clearance_damping
         (0.05, 2.0),   # time_damping
         (0.0, 25.0),   # threat_target_weight
-        (0.05, 0.8),   # aim_zero_width
-        (0.15, 1.2),   # aim_small_peak
-        (0.4, 2.5),    # aim_large_peak
+        (0.015, 0.15),  # aim_zero_width   (~0.85° to 8.6°; default ~0.045 = 2.6°)
+        (0.05,  0.35),  # aim_small_peak   (~2.9° to 20°; default ~0.12 = 6.9°)
+        (0.15,  1.20),  # aim_large_peak   (~8.6° to 69°; default ~0.35 = 20°)
         (15.0, 140.0), # evade_close_d_max
         (30.0, 220.0), # evade_mid_d_peak
         (0.3, 3.0),    # evade_soon_t_max
@@ -273,8 +268,8 @@ class DionController(KesslerController):
         (0.2, 1.0),    # evade_lat_peak (matches normalized [-1, 1] lateral_escape)
         (10.0, 150.0), # mine_safety_radius
         (60.0, 300.0), # mine_trigger_radius
-        (0.40, 2.00),    # btime_long_min
-        (0.80, 3.00),    # btime_short_max
+        (0.05,  0.40),  # btime_long_min   (default ~0.10 s = 80 px)
+        (0.10,  0.60),  # btime_short_max  (default ~0.20 s = 160 px)
         (5.0, 40.0),     # aim_turn_z_half
         (25.0, 95.0),    # aim_turn_small_peak
         (60.0, 150.0),   # aim_turn_large_start
