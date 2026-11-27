@@ -1604,8 +1604,7 @@ class DionController(KesslerController):
         turn_lo, turn_hi = ship_state.turn_rate_range
         self.turn_rate = _clamp(blended_turn_rate, turn_lo, turn_hi)
 
-        # 2. Proportional, velocity-aware escape thrust (pushes hard if heading INTO hazard,
-        #    tapers to 0 once already fleeing at evade_target_speed)
+        # Proportional, velocity-aware escape thrust
         thrust_lo, thrust_hi = ship_state.thrust_range
         svx, svy = float(self.ship_vel[0]), float(self.ship_vel[1])
         forward_speed = svx * fx + svy * fy
@@ -1613,18 +1612,12 @@ class DionController(KesslerController):
 
         if evasion_blend > 0.0 and repel_norm > 1e-6:
             target_spd = max(self.evade_target_speed, 20.0)
-            # > 1.0 when flying toward hazard (emergency brake), -> 0.0 when already fleeing fast
             speed_scale = _clamp((target_spd - escape_speed) / target_spd, 0.0, 1.5)
-            evade_gain = (evasion_blend ** self.evade_thrust_exp) * self.evade_thrust_scale
+            evade_exp = max(self.evade_thrust_exp, 0.1)
+            evade_gain = (evasion_blend ** evade_exp) * self.evade_thrust_scale
             active_thrust = thrust_cmd * evade_gain * speed_scale
         else:
             active_thrust = 0.0
-
-        # Thrust: evasion > low-threat enemy standoff/stalking > braking
-        thrust_lo, thrust_hi = ship_state.thrust_range
-        active_thrust = (thrust_cmd * 1.2) if (evasion_blend > 0.0 and repel_norm > 1e-6) else 0.0
-        svx, svy = float(self.ship_vel[0]), float(self.ship_vel[1])
-        forward_speed = svx * fx + svy * fy
 
         has_mine_ready = (
             ship_state.mines_remaining > 0 and ship_state.mine_cooldown <= 0.0
@@ -1656,20 +1649,17 @@ class DionController(KesslerController):
             thrust_hi,
         )
 
+        can_shoot = bool(game_state.asteroids) and ship_state.can_fire
         opportunistic = (
             self.has_opportunistic_shot(game_state, forward_vec)
-            if (not fire_cmd and ship_state.can_fire)
+            if (can_shoot and not fire_cmd)
             else False
         )
-        self.fire = bool(
-            game_state.asteroids and ship_state.can_fire and (fire_cmd or opportunistic)
-        )
+        self.fire = bool(can_shoot and (fire_cmd or opportunistic))
 
         ship_speed = math.hypot(svx, svy)
-        can_drop_mine = ship_state.mine_cooldown <= 0.0 and ship_state.mines_remaining > 0
-
         self.drop_mine = bool(
-            can_drop_mine
+            has_mine_ready
             and (
                 (self._ast_mine_cmd and ship_speed >= 50.0)
                 or self._pvp_mine_cmd

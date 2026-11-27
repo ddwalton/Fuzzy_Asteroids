@@ -251,7 +251,7 @@ def build_training_scenarios(base_seed: int = 42, mode: str = "all") -> List[Sce
                 {"position": (250.0, 200.0), "angle": 45.0, "lives": 3, "team": 1, "mines_remaining": 3}
             ],
             map_size=(1000, 800),
-            time_limit=20.0,
+            time_limit=60.0,
         ),
     ]
 
@@ -283,7 +283,7 @@ def build_training_scenarios(base_seed: int = 42, mode: str = "all") -> List[Sce
                 {"position": (400.0, 325.0), "angle": 90.0, "lives": 3, "team": 1, "mines_remaining": 3}
             ],
             map_size=(800, 650),
-            time_limit=100.0,
+            time_limit=60.0,
             speed_range=(110.0, 195.0),
         ),
         Scenario(
@@ -300,7 +300,7 @@ def build_training_scenarios(base_seed: int = 42, mode: str = "all") -> List[Sce
                 {"position": (425.0, 350.0), "angle": 45.0, "lives": 3, "team": 1, "mines_remaining": 3}
             ],
             map_size=(850, 700),
-            time_limit=100.0,
+            time_limit=60.0,
             ammo_limit_multiplier=0,
             stop_if_no_ammo=False,
         ),
@@ -316,7 +316,7 @@ def build_training_scenarios(base_seed: int = 42, mode: str = "all") -> List[Sce
                 {"position": (750.0, 400.0), "angle": 180.0, "lives": 3, "team": 2, "mines_remaining": 3},
             ],
             map_size=(1000, 800),
-            time_limit=30.0,
+            time_limit=60.0,
         ),
         _make_seeded_scenario(
             seed=base_seed + 102,
@@ -327,7 +327,7 @@ def build_training_scenarios(base_seed: int = 42, mode: str = "all") -> List[Sce
                 {"position": (580.0, 400.0), "angle": 225.0, "lives": 3, "team": 2, "mines_remaining": 3},
             ],
             map_size=(1000, 800),
-            time_limit=25.0,
+            time_limit=60.0,
         ),
     ]
 
