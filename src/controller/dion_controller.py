@@ -209,7 +209,7 @@ def _compile_rule_templates(
 
 class DionController(KesslerController):
     GA_PARAM_NAMES = (
-        # Stage 1 (17 genes)
+        # Stage 1 (18 genes: 0..17)
         "max_lookahead",
         "cpa_dist_threshold",
         "cpa_time_threshold",
@@ -218,6 +218,7 @@ class DionController(KesslerController):
         "threat_target_weight",
         "aim_zero_width",
         "aim_small_peak",
+        "aim_med_peak",
         "aim_large_peak",
         "evade_close_d_max",
         "evade_mid_d_peak",
@@ -227,11 +228,12 @@ class DionController(KesslerController):
         "evade_lat_peak",
         "mine_safety_radius",
         "mine_trigger_radius",
-        # Stage 2 FIS boundaries & arbitration (14 genes)
+        # Stage 2 FIS boundaries & arbitration (15 genes: 18..32)
         "btime_long_min",
         "btime_short_max",
         "aim_turn_z_half",
         "aim_turn_small_peak",
+        "aim_turn_med_peak",
         "aim_turn_large_start",
         "evade_lon_deadband",
         "ev_turn_z_half",
@@ -242,37 +244,49 @@ class DionController(KesslerController):
         "turn_evade_floor",
         "lat_turn_floor",
         "braking_gain",
-        # Stage 3 Enemy Awareness
+        # Stage 3 Enemy Awareness (5 genes: 33..37)
         "enemy_mine_lead_time",
         "enemy_mine_close_d",
         "enemy_mine_mid_d",
         "enemy_stalk_weight",
         "enemy_ship_buffer",
+        # Avoidance & Escape Scaling (7 genes: 38..44 — appended for checkpoint compatibility)
+        "safety_margin_ratio",
+        "safety_margin_px",
+        "headon_tangent_ratio",
+        "evade_turn_scale",
+        "evade_thrust_scale",
+        "evade_thrust_exp",
+        "evade_target_speed",
     )
 
     GA_PARAM_BOUNDS = (
-        (2.2, 8.0),    # max_lookahead (keep >= 2.2s so Threat FIS sees incoming rocks in time)
-        (10.0, 200.0), # cpa_dist_threshold
-        (0.8, 6.0),    # cpa_time_threshold
-        (1.0, 50.0),   # clearance_damping
-        (0.05, 2.0),   # time_damping
-        (0.0, 25.0),   # threat_target_weight
-        (0.015, 0.15),  # aim_zero_width   (~0.85° to 8.6°; default ~0.045 = 2.6°)
-        (0.05,  0.35),  # aim_small_peak   (~2.9° to 20°; default ~0.12 = 6.9°)
-        (0.15,  1.20),  # aim_large_peak   (~8.6° to 69°; default ~0.35 = 20°)
-        (15.0, 140.0), # evade_close_d_max
-        (30.0, 220.0), # evade_mid_d_peak
-        (0.3, 3.0),    # evade_soon_t_max
-        (0.8, 5.0),    # evade_later_t_peak
-        (0.02, 0.4),   # evade_lat_deadband
-        (0.2, 1.0),    # evade_lat_peak (matches normalized [-1, 1] lateral_escape)
-        (10.0, 150.0), # mine_safety_radius
-        (60.0, 300.0), # mine_trigger_radius
-        (0.05,  0.40),  # btime_long_min   (default ~0.10 s = 80 px)
-        (0.10,  0.60),  # btime_short_max  (default ~0.20 s = 160 px)
-        (5.0, 40.0),     # aim_turn_z_half
-        (25.0, 95.0),    # aim_turn_small_peak
-        (60.0, 150.0),   # aim_turn_large_start
+        # Stage 1 (18)
+        (2.2, 8.0),      # max_lookahead
+        (10.0, 300.0),   # cpa_dist_threshold
+        (0.8, 6.0),      # cpa_time_threshold
+        (1.0, 50.0),     # clearance_damping
+        (0.05, 2.0),     # time_damping
+        (0.0, 25.0),     # threat_target_weight
+        (0.015, 0.15),   # aim_zero_width   (~0.85° to 8.6°)
+        (0.05, 0.30),    # aim_small_peak   (~2.9° to 17.2°)
+        (0.12, 0.65),    # aim_med_peak     (~6.9° to 37.2°)
+        (0.25, 1.35),    # aim_large_peak   (~14.3° to 77.3°)
+        (15.0, 140.0),   # evade_close_d_max
+        (30.0, 220.0),   # evade_mid_d_peak
+        (0.3, 3.0),      # evade_soon_t_max
+        (0.8, 5.0),      # evade_later_t_peak
+        (0.02, 0.4),     # evade_lat_deadband
+        (0.2, 1.0),      # evade_lat_peak
+        (10.0, 150.0),   # mine_safety_radius
+        (60.0, 300.0),   # mine_trigger_radius
+        # Stage 2 (15)
+        (0.05, 0.40),    # btime_long_min
+        (0.10, 0.60),    # btime_short_max
+        (3.0, 30.0),     # aim_turn_z_half
+        (15.0, 75.0),    # aim_turn_small_peak
+        (45.0, 130.0),   # aim_turn_med_peak
+        (90.0, 170.0),   # aim_turn_large_start
         (0.05, 0.45),    # evade_lon_deadband
         (5.0, 60.0),     # ev_turn_z_half
         (10.0, 100.0),   # thrust_z_half
@@ -282,28 +296,36 @@ class DionController(KesslerController):
         (0.05, 0.55),    # turn_evade_floor
         (0.10, 0.70),    # lat_turn_floor
         (0.40, 2.50),    # braking_gain
-        (0.2, 2.5),      # enemy_mine_lead_time (s)
-        (40.0, 220.0),   # enemy_mine_close_d (px)
-        (150.0, 450.0),  # enemy_mine_mid_d (px)
+        # Stage 3 (5)
+        (0.2, 2.5),      # enemy_mine_lead_time
+        (40.0, 220.0),   # enemy_mine_close_d
+        (150.0, 450.0),  # enemy_mine_mid_d
         (0.0, 2.0),      # enemy_stalk_weight
-        (40.0, 200.0),   # enemy_ship_buffer (px)
+        (40.0, 200.0),   # enemy_ship_buffer
+        # Avoidance & Escape Scaling (7)
+        (0.10, 0.60),    # safety_margin_ratio
+        (4.0, 35.0),     # safety_margin_px
+        (0.10, 0.60),    # headon_tangent_ratio
+        (0.50, 2.50),    # evade_turn_scale
+        (0.25, 1.20),    # evade_thrust_scale
+        (0.50, 2.50),    # evade_thrust_exp
+        (60.0, 220.0),   # evade_target_speed
     )
 
     DEFAULT_CHROMOSOME = (
-        # Converged Stage 1 (79.382)
+        # Stage 1 (18)
         6.0366, 129.6689, 4.1695, 4.0295, 0.8593, 0.6935,
-        0.5349, 0.5849, 1.4000, 27.5525, 156.7442, 0.7607,
-        4.8126, 0.2396, 0.5182, 85.7648, 60.3828,
-        # Exact current hardcoded defaults for Stage 2
-        1.0000, 1.5000, 15.0000, 45.0000, 90.0000,
+        0.0450, 0.1050, 0.2500, 0.5500,
+        27.5525, 156.7442, 0.7607, 4.8126, 0.2396, 0.5182, 85.7648, 60.3828,
+        # Stage 2 (15)
+        0.1000, 0.2000,
+        10.0000, 40.0000, 95.0000, 140.0000,
         0.1500, 20.0000, 40.0000, 140.0000, 240.0000,
         0.2500, 0.2000, 0.3500, 1.2000,
-        # Stage 3
-        1.0,    # enemy_mine_lead_time
-        120.0,  # enemy_mine_close_d
-        260.0,  # enemy_mine_mid_d
-        0.8,    # enemy_stalk_weight
-        90.0,   # enemy_ship_buffer
+        # Stage 3 (5)
+        1.0, 120.0, 260.0, 0.8, 90.0,
+        # Avoidance & Escape Scaling (7)
+        0.25, 12.0, 0.25, 1.25, 0.75, 1.00, 135.0,
     )
 
     # Process-wide cache of static FIS assets & compiled rule tables
@@ -332,8 +354,14 @@ class DionController(KesslerController):
         )
         aim_rules = _compile_rule_templates(
             build_aim_fis_rules,
-            in_specs=(("theta_delta", ("NL", "NS", "Z", "PS", "PL")), ("bullet_time", ("S", "L"))),
-            out_specs=(("aim_turn_rate", ("NL", "NS", "Z", "PS", "PL")), ("fire", ("N", "Y"))),
+            in_specs=(
+                ("theta_delta", ("NL", "NM", "NS", "Z", "PS", "PM", "PL")),
+                ("bullet_time", ("S", "L")),
+            ),
+            out_specs=(
+                ("aim_turn_rate", ("NL", "NM", "NS", "Z", "PS", "PM", "PL")),
+                ("fire", ("N", "Y")),
+            ),
         )
         evasion_rules = _compile_rule_templates(
             build_evasion_fis_rules,
@@ -446,6 +474,7 @@ class DionController(KesslerController):
         self.threat_target_weight = self.ga_params["threat_target_weight"]
         self.aim_zero_width = self.ga_params["aim_zero_width"]
         self.aim_small_peak = self.ga_params["aim_small_peak"]
+        self.aim_med_peak = self.ga_params["aim_med_peak"]
         self.aim_large_peak = self.ga_params["aim_large_peak"]
         self.evade_close_d_max = self.ga_params["evade_close_d_max"]
         self.evade_mid_d_peak = self.ga_params["evade_mid_d_peak"]
@@ -487,6 +516,7 @@ class DionController(KesslerController):
         self.btime_short_max = self.ga_params["btime_short_max"]
         self.aim_turn_z_half = self.ga_params["aim_turn_z_half"]
         self.aim_turn_small_peak = self.ga_params["aim_turn_small_peak"]
+        self.aim_turn_med_peak = self.ga_params["aim_turn_med_peak"]
         self.aim_turn_large_start = self.ga_params["aim_turn_large_start"]
         self.evade_lon_deadband = self.ga_params["evade_lon_deadband"]
         self.ev_turn_z_half = self.ga_params["ev_turn_z_half"]
@@ -508,6 +538,19 @@ class DionController(KesslerController):
         )
         self.enemy_stalk_weight = float(self.ga_params["enemy_stalk_weight"])
         self.enemy_ship_buffer = float(self.ga_params["enemy_ship_buffer"])
+
+        n_genes = len(self.GA_PARAM_NAMES)
+        if chromosome is None:
+            vals = list(self.DEFAULT_CHROMOSOME)
+        else:
+            vals = [float(x) for x in chromosome]
+            if len(vals) < n_genes:
+                vals.extend(self.DEFAULT_CHROMOSOME[len(vals):])
+            elif len(vals) > n_genes:
+                raise ValueError(f"Expected at most {n_genes} genes, got {len(vals)}")
+
+        for name, val, (lo, hi) in zip(self.GA_PARAM_NAMES, vals, self.GA_PARAM_BOUNDS):
+            setattr(self, name, _clamp(val, lo, hi))
 
         # build 5-node NumPy Mamdani FIS tree
         self._init_fis_tree()
@@ -571,10 +614,11 @@ class DionController(KesslerController):
             out_specs=(cache["threat_out_spec"],),
         )
 
-        # --- 2. Aim FIS ---
-        z_half = max(self.aim_zero_width, 0.03)
-        s_peak = max(self.aim_small_peak, z_half + 0.04)
-        l_peak = max(self.aim_large_peak, s_peak + 0.06)
+        # --- 2. Aim FIS (7-set partitioned MFs) ---
+        z_half = max(self.aim_zero_width, 0.015)
+        s_peak = max(self.aim_small_peak, z_half + 0.03)
+        m_peak = max(self.aim_med_peak, s_peak + 0.04)
+        l_peak = max(self.aim_large_peak, m_peak + 0.05)
         outer = max(l_peak + 0.2, math.pi)
         s_inner = z_half * 0.5  # prevents NS/PS from contesting fire_out["Y"] at theta ≈ 0
 
@@ -582,16 +626,18 @@ class DionController(KesslerController):
         theta_in_spec = _make_input_spec(
             theta_univ,
             (
-                _trapmf(theta_univ, -outer, -outer, -l_peak, -s_peak),
-                _safe_trimf(theta_univ, [-l_peak, -s_peak, -s_inner]),
+                _trapmf(theta_univ, -outer, -outer, -l_peak, -m_peak),
+                _safe_trimf(theta_univ, [-l_peak, -m_peak, -s_peak]),
+                _safe_trimf(theta_univ, [-m_peak, -s_peak, -s_inner]),
                 _safe_trimf(theta_univ, [-z_half, 0.0, z_half]),
-                _safe_trimf(theta_univ, [s_inner, s_peak, l_peak]),
-                _trapmf(theta_univ, s_peak, l_peak, outer, outer),
+                _safe_trimf(theta_univ, [s_inner, s_peak, m_peak]),
+                _safe_trimf(theta_univ, [s_peak, m_peak, l_peak]),
+                _trapmf(theta_univ, m_peak, l_peak, outer, outer),
             ),
         )
 
         btime_univ = cache["btime_univ"]
-        btime_long_min = _clamp(self.btime_long_min, 0.1, 3.5)
+        btime_long_min = _clamp(self.btime_long_min, 0.05, 3.5)
         btime_short_max = _clamp(self.btime_short_max, btime_long_min + 0.1, 3.9)
         btime_in_spec = _make_input_spec(
             btime_univ,
@@ -602,21 +648,23 @@ class DionController(KesslerController):
         )
 
         turn_univ = cache["turn_univ"]
-        at_z = _clamp(self.aim_turn_z_half, 5.0, 60.0)
-        at_s = _clamp(self.aim_turn_small_peak, at_z + 5.0, 140.0)
-        at_l = _clamp(self.aim_turn_large_start, at_s + 10.0, 170.0)
-        at_s_outer = min(180.0, max(at_l + (180.0 - at_l) / 3.0, at_s * 2.0))
-        # Centroid of PL = [at_l, 180, 180] is (at_l + 360) / 3; precompute scale to hit full 180 deg/s
-        self._aim_turn_scale = 180.0 / max((at_l + 360.0) / 3.0, 60.0)
+        at_z = _clamp(self.aim_turn_z_half, 3.0, 40.0)
+        at_s = _clamp(self.aim_turn_small_peak, at_z + 5.0, 90.0)
+        at_m = _clamp(self.aim_turn_med_peak, at_s + 10.0, 140.0)
+        at_l = _clamp(self.aim_turn_large_start, at_m + 10.0, 170.0)
+        # Centroid of PL = [at_m, 180, 180] is (at_m + 360) / 3; precompute scale to hit full 180 deg/s
+        self._aim_turn_scale = 180.0 / max((at_m + 360.0) / 3.0, 60.0)
 
         aim_turn_out_spec = _make_output_spec(
             turn_univ,
             (
-                _safe_trimf(turn_univ, [-180.0, -180.0, -at_l]),
-                _safe_trimf(turn_univ, [-at_s_outer, -at_s, 0.0]),
+                _safe_trimf(turn_univ, [-180.0, -180.0, -at_m]),
+                _safe_trimf(turn_univ, [-at_l, -at_m, -at_s]),
+                _safe_trimf(turn_univ, [-at_m, -at_s, 0.0]),
                 _safe_trimf(turn_univ, [-at_z, 0.0, at_z]),
-                _safe_trimf(turn_univ, [0.0, at_s, at_s_outer]),
-                _safe_trimf(turn_univ, [at_l, 180.0, 180.0]),
+                _safe_trimf(turn_univ, [0.0, at_s, at_m]),
+                _safe_trimf(turn_univ, [at_s, at_m, at_l]),
+                _safe_trimf(turn_univ, [at_m, 180.0, 180.0]),
             ),
         )
 
@@ -1128,7 +1176,12 @@ class DionController(KesslerController):
         r_dot_v = dx * vx + dy * vy
 
         ast_rad = float(asteroid.radius)
-        safety_radius = float(ship.radius) + ast_rad + 0.15 * ast_rad + 4.0
+        safety_radius = (
+            float(ship.radius)
+            + ast_rad
+            + self.safety_margin_ratio * ast_rad
+            + self.safety_margin_px
+        )
 
         if v_rel_sq < 1e-6:
             d_cpa = curr_dist - safety_radius
@@ -1176,7 +1229,7 @@ class DionController(KesslerController):
         off_norm = math.hypot(ox, oy)
         r_dot_v = rx * vx + ry * vy
 
-        if r_dot_v < 0.0 and v_norm > 1e-3 and off_norm < 0.25 * safety_radius:
+        if r_dot_v < 0.0 and v_norm > 1e-3 and off_norm < self.headon_tangent_ratio * safety_radius:
             px, py = -vy / v_norm, vx / v_norm
             if off_norm > 1e-3:
                 ref_x, ref_y = -ox, -oy
@@ -1277,23 +1330,31 @@ class DionController(KesslerController):
             r_dot_v = dx * vx + dy * vy
 
             ast_rad = float(ast.radius)
-            safety_radius = ship_radius + ast_rad + 0.15 * ast_rad + 4.0
+            safety_radius = (
+                ship_radius + ast_rad + self.safety_margin_ratio * ast_rad + self.safety_margin_px
+            )
 
             if v_rel_sq < 1e-6:
                 d_cpa = curr_dist - safety_radius
                 t_threat = 0.0 if d_cpa <= 0.0 else inf
                 off_x, off_y = dx, dy
+            elif curr_dist <= safety_radius:
+                # already inside safety buffer: push directly away from current center
+                t_threat = 0.0
+                d_cpa = curr_dist - safety_radius
+                off_x, off_y = dx, dy
             else:
                 t_cpa_raw = -r_dot_v / v_rel_sq
-                t_cpa = 0.0 if t_cpa_raw <= 0.0 else (max_lookahead if t_cpa_raw >= max_lookahead else t_cpa_raw)
+                t_cpa = (
+                    0.0
+                    if t_cpa_raw <= 0.0
+                    else (max_lookahead if t_cpa_raw >= max_lookahead else t_cpa_raw)
+                )
                 off_x = dx + vx * t_cpa
                 off_y = dy + vy * t_cpa
                 d_cpa = math.hypot(off_x, off_y) - safety_radius
 
-                if curr_dist <= safety_radius:
-                    t_threat = 0.0
-                    d_cpa = curr_dist - safety_radius
-                elif r_dot_v >= 0.0:
+                if r_dot_v >= 0.0:
                     t_threat = inf
                 else:
                     c = r0_sq - safety_radius * safety_radius
@@ -1535,13 +1596,29 @@ class DionController(KesslerController):
         )
 
         scaled_aim_turn = self.aim_turn_rate * self._aim_turn_scale
-        scaled_evade_turn = self.evade_turn_rate * 1.5
+        scaled_evade_turn = self.evade_turn_rate * self.evade_turn_scale
         blended_turn_rate = (
             (1.0 - turn_evasion_weight) * scaled_aim_turn
             + turn_evasion_weight * scaled_evade_turn
         )
         turn_lo, turn_hi = ship_state.turn_rate_range
         self.turn_rate = _clamp(blended_turn_rate, turn_lo, turn_hi)
+
+        # 2. Proportional, velocity-aware escape thrust (pushes hard if heading INTO hazard,
+        #    tapers to 0 once already fleeing at evade_target_speed)
+        thrust_lo, thrust_hi = ship_state.thrust_range
+        svx, svy = float(self.ship_vel[0]), float(self.ship_vel[1])
+        forward_speed = svx * fx + svy * fy
+        escape_speed = svx * ex + svy * ey
+
+        if evasion_blend > 0.0 and repel_norm > 1e-6:
+            target_spd = max(self.evade_target_speed, 20.0)
+            # > 1.0 when flying toward hazard (emergency brake), -> 0.0 when already fleeing fast
+            speed_scale = _clamp((target_spd - escape_speed) / target_spd, 0.0, 1.5)
+            evade_gain = (evasion_blend ** self.evade_thrust_exp) * self.evade_thrust_scale
+            active_thrust = thrust_cmd * evade_gain * speed_scale
+        else:
+            active_thrust = 0.0
 
         # Thrust: evasion > low-threat enemy standoff/stalking > braking
         thrust_lo, thrust_hi = ship_state.thrust_range

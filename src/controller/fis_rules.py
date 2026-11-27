@@ -21,32 +21,37 @@ def build_threat_fis_rules(d_var, t_var, threat_out):
 
 def build_aim_fis_rules(theta_var, btime_var, turn_out, fire_out):
     """
-    Node 2: Closest baseline equivalent using 5 heading sets (NL, NS, Z, PS, PL)
-    and 2 bullet_time sets (S, L).
+    Node 2: 7-set heading tracking (NL, NM, NS, Z, PS, PM, PL) and
+    2-set bullet_time firing gate (S, L).
     """
     return (
-        # Heading tracking (matches baseline 1-to-1 mapping across all bullet times)
+        # Heading tracking (1-to-1 across all 7 angular error sets)
         ctrl.Rule(theta_var["NL"], turn_out["NL"]),
+        ctrl.Rule(theta_var["NM"], turn_out["NM"]),
         ctrl.Rule(theta_var["NS"], turn_out["NS"]),
         ctrl.Rule(theta_var["Z"], turn_out["Z"]),
         ctrl.Rule(theta_var["PS"], turn_out["PS"]),
+        ctrl.Rule(theta_var["PM"], turn_out["PM"]),
         ctrl.Rule(theta_var["PL"], turn_out["PL"]),
 
         # Long intercept time (L): fire only in the innermost cone (Z)
         ctrl.Rule(btime_var["L"] & theta_var["NL"], fire_out["N"]),
+        ctrl.Rule(btime_var["L"] & theta_var["NM"], fire_out["N"]),
         ctrl.Rule(btime_var["L"] & theta_var["NS"], fire_out["N"]),
         ctrl.Rule(btime_var["L"] & theta_var["Z"], fire_out["Y"]),
         ctrl.Rule(btime_var["L"] & theta_var["PS"], fire_out["N"]),
+        ctrl.Rule(btime_var["L"] & theta_var["PM"], fire_out["N"]),
         ctrl.Rule(btime_var["L"] & theta_var["PL"], fire_out["N"]),
 
         # Short / point-blank intercept time (S): fire across all heading errors
         ctrl.Rule(btime_var["S"] & theta_var["NL"], fire_out["Y"]),
+        ctrl.Rule(btime_var["S"] & theta_var["NM"], fire_out["Y"]),
         ctrl.Rule(btime_var["S"] & theta_var["NS"], fire_out["Y"]),
         ctrl.Rule(btime_var["S"] & theta_var["Z"], fire_out["Y"]),
         ctrl.Rule(btime_var["S"] & theta_var["PS"], fire_out["Y"]),
+        ctrl.Rule(btime_var["S"] & theta_var["PM"], fire_out["Y"]),
         ctrl.Rule(btime_var["S"] & theta_var["PL"], fire_out["Y"]),
     )
-
 
 def build_evasion_fis_rules(threat_var, lon_var, lat_var, turn_out, thrust_out):
     """
