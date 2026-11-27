@@ -8,3 +8,7 @@ scipy==1.18.1
 networkx==3.7
 matplotlib==3.11.2
 pillow==13.0.0
+
+# Only needed for GA training (playing the game doesn't need it). EasyGA pins an old
+# matplotlib that won't build on new Python, so install it without its dependencies:
+#   pip install --no-deps EasyGA==1.6.1 tabulate
