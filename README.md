@@ -1,81 +1,18 @@
-# DionController & Fuzzy GA Optimizer (Kessler Game)
+AstDestroyer — Genetic Fuzzy Tree Controller for Kessler GameECE 449: Intelligent Systems Engineering (Fall 2026) — Group ProjectGroup #14: Robert Chi, Sean William Janzen, Dion Daniel Gilbert WaltonAstDestroyer is an autonomous spacecraft controller for the Kessler Game (v2.4.0) implemented in team_controller.py. It pairs deterministic geometric perception and short-horizon trajectory planning with a five-system Mamdani Fuzzy Inference Tree whose membership functions and perception weights are tuned via a Genetic Algorithm (GA).RequirementsRuntime DependenciesPython 3kesslergame (v2.4.0)scikit-fuzzynumpyRetraining Dependencies (Optional)EasyGA (only required when running the genetic algorithm via --train)pip install kesslergame==2.4.0 scikit-fuzzy numpy
+# Optional, for GA retraining:
+pip install EasyGA
+UsageRunning the ControllerImport AstDestroyer from team_controller.py and pass it into your Kessler Game scenario's controller list:from team_controller import AstDestroyer
 
-A Mamdani Fuzzy Inference System (FIS) controller (`DionController`) for the **Kessler Game**, paired with a real-valued Genetic Algorithm (`train_ga.py`) to optimize its 16-parameter chromosome.
+# Uses the GA-tuned BEST_GENES by default
+controller = AstDestroyer()
 
-`DionController` uses `skfuzzy` Mamdani control simulations for aiming and obstacle avoidance, toroidal-aware Closest Point of Approach (CPA) collision checks, mine deployment gating, and stationary mine repulsion in the CPA solver.
+# Pass into KesslerGame.run(...)
+# controllers=[controller, ...]
+You can also instantiate the controller with a custom 22-element normalized gene vector (values in $[0, 1]$), such as the hand-tuned baseline:from team_controller import AstDestroyer, BASELINE_GENES
 
----
-
-## Basic Commands
-
-### 1. Quick Smoke Test (Fast Sanity Check)
-
-Run a small population and generation count to verify imports, timing, and fitness output:
-
-```bash
-python ga_optimizer/train_ga.py --pop-size 4 --generations 2 --skip-baseline
-
-```
-
-### 2. Standard Training Run with Checkpointing
-
-Save progress every generation (recommended for long runs or Google Colab / Google Drive):
-
-```bash
-python ga_optimizer/train_ga.py \
-  --pop-size 16 \
-  --generations 20 \
-  --checkpoint /content/drive/MyDrive/kessler_ga/best_dion_chromosome.json
-
-```
-
-### 3. Resume from a Saved Checkpoint
-
-Continue from an existing checkpoint JSON and optionally increase `--generations`:
-
-```bash
-python ga_optimizer/train_ga.py \
-  --pop-size 16 \
-  --generations 30 \
-  --checkpoint /content/drive/MyDrive/kessler_ga/best_dion_chromosome.json \
-  --resume /content/drive/MyDrive/kessler_ga/best_dion_chromosome.json
-
-```
-
-### 4. Local Visual Replay (`Tkinter`)
-
-Run a visual match after training on a desktop environment with display support (avoid `--visualize` in headless Colab):
-
-```bash
-python ga_optimizer/train_ga.py --pop-size 4 --generations 1 --visualize
-
-```
-
----
-
-## CLI Arguments (`ga_optimizer/train_ga.py`)
-
-| Argument | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--pop-size` | `int` | `12` | Number of chromosomes per generation. |
-| `--generations` | `int` | `5` | Target total generation count (`0` to `generations - 1`). |
-| `--crossover-rate` | `float` | `0.8` | Probability of applying BLX-alpha crossover between selected parents. |
-| `--mutation-rate` | `float` | `0.25` | Per-gene probability of applying annealed Gaussian mutation. |
-| `--mutation-sigma` | `float` | `0.15` | Initial mutation standard deviation relative to each gene's parameter span. |
-| `--elite-count` | `int` | `1` | Number of top-scoring individuals carried directly into the next generation. |
-| `--tournament-size` | `int` | `2` | Candidate pool size for tournament parent selection. |
-| `--seed` | `int` | `42` | Random number generator seed for reproducible runs. |
-| `--checkpoint` | `str` | `best_dion_chromosome.json` | File path where per-generation state, best fitness, and best chromosome are saved. |
-| `--resume` | `str` | `None` | Path to a checkpoint JSON file to restore population, best chromosome, and generation index. |
-| `--accuracy-weight` | `float` | `5.0` | Weight applied to shot accuracy in the scenario fitness score. |
-| `--death-penalty` | `float` | `8.0` | Penalty subtracted per ship death in the scenario fitness score. |
-| `--clear-bonus-weight` | `float` | `10.0` | Weight applied to `time_remaining_ratio` when a scenario finishes early. |
-| `--skip-baseline` | `flag` | `False` | Skips printing per-scenario baseline diagnostics for `DEFAULT_CHROMOSOME` before evolution starts. |
-| `--visualize` | `flag` | `False` | Runs a single `GraphicsType.Tkinter` match with the best chromosome at the end of training. |
-
----
-
-## Practical Notes
-
-* **Headless vs. GUI:** Training uses `TrainerEnvironment` with `graphics_type=None` and `realtime_multiplier=0` for unthrottled simulation speed. Enable `--visualize` only when a GUI display is available.
-* **Runtime & Colab:** Each `skfuzzy` Mamdani simulation evaluates rules and defuzzifies outputs every tick. Start with small `--pop-size` and `--generations` values to measure per-generation wall time before scaling up, and point `--checkpoint` to persistent storage (such as Google Drive) so mid-run interruptions don't lose progress.
+baseline_controller = AstDestroyer(genes=BASELINE_GENES)
+Retraining with the Genetic AlgorithmTo re-run the genetic optimization defined in team_controller.py:python team_controller.py --train
+Controller ArchitectureEvery simulation frame ($1/30\text{ s}$), actions(ship_state, game_state) executes a two-stage pipeline: Perception followed by Fuzzy Decision-Making.threat FIS -> danger --+--> turn FIS   -> turn_rate --> (bullet path) --> fire FIS -> fire
+                       +--> thrust FIS -> thrust
+                       +--> mine FIS   -> drop_mine
+1. Perception (Geometry & Look-Ahead Planning)The perception layer performs pure geometric estimation without making control decisions:In-Flight Bullet Tracking (_doom_times): Identifies asteroids that will already be struck by bullets currently in flight so the ship avoids wasting shots on doomed targets.Wrap-Around Target Acquisition (_aim_candidates, _pick_target): Evaluates every asteroid and its near-map wrap-around copies to compute required turning frames and intercept times, accounting for turn-rate limits and gun reload cooldown. Threatening asteroids on a collision course receive boosted targeting priority.9-Manoeuvre Dodge Planner (_plan): Simulates 9 candidate manoeuvres—combining thrust (forward, none, back) and turning (left, keep aiming, right)—over a look-ahead horizon using the game's drag and velocity physics.Performs continuous closest-approach collision checks between time steps ($\Delta t_{\text{plan}} = 0.1\text{ s}$) so fast, small asteroids cannot slip between samples.Accounts for opponent ship trajectories, active mine blast radii (applying an early escape buffer before detonation), and respawn invulnerability windows.Commits to the highest-scoring manoeuvre with a confidence factor scaled by its advantage over coasting, preferring safe escapes that preserve aim when available.Post-Turn Shot Evaluation (_shot_quality): Evaluates the predicted miss distance of the bullet after applying the current frame's chosen turn_rate.Mine Blast Valuation (_blast_value): Estimates how many asteroids and weighted opponent ships a mine dropped at the current position would catch, while verifying that an escape manoeuvre can clear the blast radius.2. Fuzzy Decision Tree (scikit-fuzzy)Five compact Mamdani Fuzzy Inference Systems (FIS) translate perceived state into ship actions:Fuzzy SystemInputsOutputRolethreatttc (coast time-to-collision), escape (best-escape TTC)danger $\in [0, 1]$Evaluates immediate collision risk and whether the ship is trapped. Evaluated both with and without respawn invulnerability (since firing or dropping a mine cancels invulnerability).turnaim (error in turning frames), danger, esc_turnturn_rate (fraction of max turn)Blends precision target tracking during calm states with evasive turning during high danger.thrustdanger, esc_thrust, speed (normalized)thrust (fraction of max thrust)Applies evasive acceleration under medium/high danger, or brakes/idles when safe.firemiss (miss distance / asteroid radius), risk (respawn risk)fire ($> 0 \implies \text{True}$)Fires only when the post-turn shot accuracy is acceptable and ending respawn invulnerability is safe.mineblast (effective targets in blast), dangerdrop_mine ($> 0 \implies \text{True}$)Deploys a mine when target density is high and danger is not critical.3. Runtime Speedup (FuzzySurface)Evaluating scikit-fuzzy control simulations frame-by-frame is too slow for real-time evaluation across large GA populations. Instead:Each fuzzy system is formally defined using scikit-fuzzy.On initialization, FuzzySurface computes each system's output surface once across a discretized input grid (via a vectorized ControlSystemSimulation call, with a scalar fallback for older scikit-fuzzy versions).During actions(), outputs are retrieved via 1D/2D/3D linear interpolation over the precomputed lookup tables, matching scikit-fuzzy at roughly $100\times$ the speed.Built surfaces are cached (up to 64 gene vectors in _SURFACE_CACHE), and state extraction uses Kessler 2.4's game_state.compact fast path when available.Genetic OptimizationThe controller exposes 22 normalized genes in $[0, 1]$ (GENE_SPEC), decoded linearly to physical ranges by decode(genes). BEST_GENES was evolved with EasyGA across four training stages (24 individuals $\times$ 25 generations per stage):Stage 1 (Bootstrapping): Trained against test_controller and a frozen copy of BASELINE_GENES, improving fitness from $0.210$ to $0.338$.Stage 2 (Self-Play Fine-Tuning): Fine-tuned against the Stage 1 champion; no further improvement was observed, so the champion was retained.Stage 3 (Practice League): Trained against a league of independently built agents (holding out a Sonnet-built agent for validation).Stage 4 (Expanded League & Held-Out Exam): Trained against an expanded league including the strongest opponent (Opus Two) across 10 map styles. The final BEST_GENES vector was chosen from the top 5 candidates based on a held-out evaluation exam featuring unseen agents (Opus Three, Sonnet), held-out map styles, and Thales' official example maps.Gene Specification (GENE_SPEC)SubsystemGene NameRangeDescriptionThreat FISthr_ttc_s$[0.2, 1.5]$Time-to-collision ($\text{s}$) that is fully "short"thr_ttc_l$[0.3, 1.5]$Additional seconds past thr_ttc_s until "long"thr_esc$[0.2, 1.5]$Best-escape time ($\text{s}$) below which the ship is "trapped"Turn FISturn_s$[0.3, 1.5]$Aim error (in turn frames) of the "small" peakturn_m$[0.5, 4.0]$Additional width to the "large" shoulderturn_out_s$[0.3, 1.2]$Turn output multiplier at the "small" peakturn_esc$[0.3, 1.0]$Turn output when escaping (fraction of max turn rate)Thrust FISthrust_hi$[0.5, 1.0]$Thrust fraction under high dangerthrust_md$[0.0, 0.8]$Thrust fraction under medium dangerthrust_brake$[0.0, 0.6]$Braking thrust fraction when safe and movingthrust_idle$[-0.3, 0.3]$Idle thrust fraction when safe and stillMine FISmine_lo$[0.5, 5.0]$Blast target count considered "low"mine_hi$[0.5, 6.0]$Additional blast targets until "high"Fire FISfire_miss$[0.4, 1.3]$Miss distance / asteroid radius threshold for a "good" shotfire_risk$[0.1, 0.9]$Respawn risk threshold above which fire is heldPerceptionw_threat$[0.0, 1.5]$Targeting priority ($\text{s}$) for asteroids on a collision courseplan_h$[1.0, 3.0]$Dodge-planner look-ahead horizon ($\text{s}$)margin$[0.0, 40.0]$Extra collision clearance kept from asteroids ($\text{m}$)opp_mine_w$[0.0, 5.0]$Asteroid-equivalent value of an opponent inside a mine blastesc_temp$[0.05, 0.6]$Planner score gap ($\text{s}$) at which an escape reaches full confidencew_flight$[0.0, 1.0]$Targeting weight of bullet flight time relative to turning timekeep_aim$[0.0, 0.6]$Planner bonus ($\text{s}$) for collision-free escapes that maintain aimKessler 2.4.0 ConstantsValues not exposed directly in game_state are configured at the top of team_controller.py:BULLET_SPEED: $800.0\text{ m/s}$MINE_FUSE: $3.0\text{ s}$MINE_BLAST_RADIUS: $150.0\text{ m}$MINE_ESCAPE: $2.0\text{ s}$ (lead time before detonation to begin escaping)MINE_CLEARANCE: $25.0\text{ m}$ (extra safety buffer outside blast radius)PLAN_STEP: $0.1\text{ s}$ (dodge-planner time discretization)
