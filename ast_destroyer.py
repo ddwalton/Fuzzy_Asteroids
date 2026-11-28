@@ -383,7 +383,7 @@ class AstDestroyer(KesslerController):
 
     @property
     def name(self) -> str:
-        return "Ast Destoryer"
+        return "Ast Destroyer"
 
     # ---------------------------------------------------------------- reading the state
     @staticmethod
