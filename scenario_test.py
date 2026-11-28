@@ -9,7 +9,7 @@ from kesslergame import Scenario, KesslerGame, GraphicsType
 from test_controller import TestController
 from scott_dick_controller import ScottDickController
 from graphics_both import GraphicsBoth
-from team_controller import TeamController          # our agent (Group #14)
+from ast_destroyer import AstDestroyer          # our agent (Group #14)
 from dion_controller import DionController
 
 # Define game scenario

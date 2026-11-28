@@ -3,7 +3,7 @@
 #
 # Genetic fuzzy tree controller for the Kessler game (version 2.4.0).
 #
-# Using it:   from team_controller import TeamController   ->   controllers=[TeamController(), ...]
+# Using it:   from team_controller import AstDestroyer   ->   controllers=[AstDestroyer(), ...]
 #             Needs only kesslergame, scikit-fuzzy and numpy.
 # Retraining: python team_controller.py --train   (genetic algorithm, needs EasyGA; see the bottom)
 #
@@ -372,7 +372,7 @@ def _images(A, V, R, W, H, pad=250.0):
     return Ai[m], V[idx], R[idx], idx
 
 
-class TeamController(KesslerController):
+class AstDestroyer(KesslerController):
     """Genetic fuzzy tree controller."""
 
     def __init__(self, genes=None):
@@ -383,7 +383,7 @@ class TeamController(KesslerController):
 
     @property
     def name(self) -> str:
-        return "Fuzzy Tree"
+        return "Ast Destoryer"
 
     # ---------------------------------------------------------------- reading the state
     @staticmethod
@@ -908,7 +908,7 @@ def make_controller(cspec):
     opponent defined in another file (path relative to this file)."""
     kind = cspec[0]
     if kind == "team":
-        return TeamController(cspec[1])
+        return AstDestroyer(cspec[1])
     if kind == "test":
         from test_controller import TestController
         return TestController()
@@ -1086,7 +1086,7 @@ def run_ga(pop_size=24, generations=25, workers=None, out_dir="ga_runs", seed=44
 
 if __name__ == "__main__":
     import argparse
-    ap = argparse.ArgumentParser(description="Group #14 Kessler agent.  Import TeamController to play; "
+    ap = argparse.ArgumentParser(description="Group #14 Kessler agent.  Import AstDestroyer to play; "
                                              "use --train to retune its genes with EasyGA.")
     ap.add_argument("--train", action="store_true", help="run the genetic algorithm (about an hour)")
     ap.add_argument("--pop", type=int, default=24, help="population size")
@@ -1094,8 +1094,8 @@ if __name__ == "__main__":
     ap.add_argument("--workers", type=int, default=None, help="worker processes (default: all cores but one)")
     a = ap.parse_args()
     if not a.train:
-        print("This file is the agent.  To play:  from team_controller import TeamController")
-        print("                                   controllers=[TeamController(), TestController()]")
+        print("This file is the agent.  To play:  from team_controller import AstDestroyer")
+        print("                                   controllers=[AstDestroyer(), TestController()]")
         print("To retrain its genes with the genetic algorithm:  python team_controller.py --train")
         print("(needs EasyGA: pip install --no-deps EasyGA tabulate; takes about an hour)")
     else:
