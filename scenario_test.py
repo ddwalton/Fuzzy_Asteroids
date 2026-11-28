@@ -39,7 +39,7 @@ pre = time.perf_counter()
 # Ship 1 (team 1) is our agent.  Pick the opponent for ship 2 by changing which line is active:
 opponent = TestController()            # the agent we must beat for the assignment
 # opponent = ScottDickController()     # Dr. Dick's example (prints a lot while it runs)
-score, perf_data = game.run(scenario=my_test_scenario, controllers=[TeamController(), DionController()])
+score, perf_data = game.run(scenario=my_test_scenario, controllers=[AstDestroyer(), DionController()])
 
 # Print out some general info about the result
 print('Scenario eval time: '+str(time.perf_counter()-pre))
