@@ -3,7 +3,7 @@
 **ECE 449: Intelligent Systems Engineering (Fall 2026) — Group Project**  
 **Group #14:** Robert Chi, Sean William Janzen, Dion Daniel Gilbert Walton
 
-`AstDestroyer` is an autonomous spacecraft controller for the **Kessler Game (v2.4.0)** implemented in `team_controller.py`. It pairs deterministic geometric perception and short-horizon trajectory planning with a **five-system Mamdani Fuzzy Inference Tree** whose membership functions and perception weights are tuned via a **Genetic Algorithm (GA)**.
+`AstDestroyer` is an autonomous spacecraft controller for the **Kessler Game (v2.4.0)** implemented in `ast_destroyer.py`. It pairs deterministic geometric perception and short-horizon trajectory planning with a **five-system Mamdani Fuzzy Inference Tree** whose membership functions and perception weights are tuned via a **Genetic Algorithm (GA)**.
 
 ---
 
@@ -29,10 +29,10 @@ pip install EasyGA
 ## Usage
 
 ### Running the Controller
-Import `AstDestroyer` from `team_controller.py` and pass it into your Kessler Game scenario's controller list:
+Import `AstDestroyer` from `ast_destroyer.py` and pass it into your Kessler Game scenario's controller list:
 
 ```python
-from team_controller import AstDestroyer
+from ast_destroyer import AstDestroyer
 
 # Uses the GA-tuned BEST_GENES by default
 controller = AstDestroyer()
@@ -44,16 +44,16 @@ controller = AstDestroyer()
 You can also instantiate the controller with a custom 22-element normalized gene vector (values in $[0, 1]$), such as the hand-tuned baseline:
 
 ```python
-from team_controller import AstDestroyer, BASELINE_GENES
+from ast_destroyer import AstDestroyer, BASELINE_GENES
 
 baseline_controller = AstDestroyer(genes=BASELINE_GENES)
 ```
 
 ### Retraining with the Genetic Algorithm
-To re-run the genetic optimization defined in `team_controller.py`:
+To re-run the genetic optimization defined in `ast_destroyer.py`:
 
 ```bash
-python team_controller.py --train
+python ast_destroyer.py --train
 ```
 
 ---
@@ -141,7 +141,7 @@ The controller exposes **22 normalized genes** in $[0, 1]$ (`GENE_SPEC`), decode
 
 ## Kessler 2.4.0 Constants
 
-Values not exposed directly in `game_state` are configured at the top of `team_controller.py`:
+Values not exposed directly in `game_state` are configured at the top of `ast_destroyer.py`:
 
 * `BULLET_SPEED`: $800.0\text{ m/s}$
 * `MINE_FUSE`: $3.0\text{ s}$
