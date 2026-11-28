@@ -328,6 +328,58 @@ class DionController(KesslerController):
         0.25, 12.0, 0.25, 1.25, 0.75, 1.00, 135.0,
     )
 
+    BEST_CHROMOSOME = (
+        # Stage 1 (18)
+        8.0,                  # max_lookahead
+        156.7442,             # cpa_dist_threshold
+        4.937892579196529,    # cpa_time_threshold
+        4.0295,               # clearance_damping
+        0.8071762669301202,   # time_damping
+        2.453233494663791,    # threat_target_weight
+        0.0989217930109898,   # aim_zero_width
+        0.13236085658372432,  # aim_small_peak
+        0.23366269964447367,  # aim_med_peak
+        0.55,                 # aim_large_peak
+        27.5525,              # evade_close_d_max
+        129.6689,             # evade_mid_d_peak
+        0.7607,               # evade_soon_t_max
+        4.1695,               # evade_later_t_peak
+        0.20810753365012746,  # evade_lat_deadband
+        0.47088228289864914,  # evade_lat_peak
+        85.7648,              # mine_safety_radius
+        60.0,                 # mine_trigger_radius
+        # Stage 2 (15)
+        0.1,                  # btime_long_min
+        0.2,                  # btime_short_max
+        10.139099176401729,   # aim_turn_z_half
+        40.0,                 # aim_turn_small_peak
+        95.0,                 # aim_turn_med_peak
+        143.1029882083992,    # aim_turn_large_start
+        0.14164913539611282,  # evade_lon_deadband
+        14.97840539106518,    # ev_turn_z_half
+        10.688774138660484,   # thrust_z_half
+        140.0,                # thrust_small_peak
+        318.4755073190493,    # thrust_large_start
+        0.25,                 # evade_blend_floor
+        0.2,                  # turn_evade_floor
+        0.35,                 # lat_turn_floor
+        1.8721034033082895,   # braking_gain
+        # Stage 3 (5)
+        1.0338413599957352,   # enemy_mine_lead_time
+        83.21699046972168,    # enemy_mine_close_d
+        282.3111459580109,    # enemy_mine_mid_d
+        0.2516685352007053,   # enemy_stalk_weight
+        83.68041578463965,    # enemy_ship_buffer
+        # Avoidance & Escape Scaling (7)
+        0.1,                  # safety_margin_ratio
+        12.0,                 # safety_margin_px
+        0.3787934049726465,   # headon_tangent_ratio
+        1.2568423286369117,   # evade_turn_scale
+        0.75,                 # evade_thrust_scale
+        0.5,                  # evade_thrust_exp
+        169.9388881086872,    # evade_target_speed
+    )
+
     # Process-wide cache of static FIS assets & compiled rule tables
     _STATIC_FIS_CACHE: Optional[Dict[str, Any]] = None
 
@@ -556,7 +608,7 @@ class DionController(KesslerController):
         self._init_fis_tree()
 
     def _unpack_chromosome(self, chromosome: Optional[Sequence[float]]) -> Dict[str, float]:
-        genes = self.DEFAULT_CHROMOSOME if chromosome is None else chromosome
+        genes = self.BEST_CHROMOSOME if chromosome is None else chromosome
         if len(genes) != len(self.GA_PARAM_NAMES):
             raise ValueError(
                 f"Expected chromosome of length {len(self.GA_PARAM_NAMES)}, got {len(genes)}"
