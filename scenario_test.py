@@ -10,6 +10,7 @@ from test_controller import TestController
 from scott_dick_controller import ScottDickController
 from graphics_both import GraphicsBoth
 from team_controller import TeamController          # our agent (Group #14)
+from dion_controller import DionController
 
 # Define game scenario
 my_test_scenario = Scenario(name='Test Scenario',
