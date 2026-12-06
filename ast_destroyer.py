@@ -534,9 +534,16 @@ class AstDestroyer(KesslerController):
         ts0 = np.concatenate([[0.0], ts])                                # (S+1,)
         rel_a = rel_now[keep][None, :, :] + V[keep][None, :, :] * ts0[:, None, None]   # (S+1, K, 2)
         disp0 = np.concatenate([np.zeros((9, 1, 2)), disp], axis=1)      # (9, S+1, 2)
-        rel = rel_a[None, :, :, :] - disp0[:, :, None, :]                # (9, S+1, K, 2)
-        r0 = rel[:, :-1]
-        d = rel[:, 1:] - r0
+        rel = rel_a[None, :, :, :] - disp0[:, :, None, :]      
+                # (9, S+1, K, 2)
+        ##r0 = rel[:, :-1]
+        ##d = rel[:, 1:] - r0
+        # Calculate continuous relative movement before wrapping positions.
+        d = rel[:, 1:] - rel[:, :-1]
+
+        # Select the nearest periodic image at each prediction step.
+        r0 = (rel[:, :-1] + half) % size - half
+        
         dd = np.einsum("osnk,osnk->osn", d, d)
         u = np.clip(-np.einsum("osnk,osnk->osn", r0, d) / np.maximum(dd, 1e-9), 0.0, 1.0)
         closest = r0 + d * u[..., None]
