@@ -1,5 +1,5 @@
 """
-Headless baseline: ScottDickController (team 1) vs TestController (team 2).
+Headless baseline: AstDestroyer (team 1) vs TestController (team 2).
 
 Runs N games with no graphics and prints per-game and total results.
 Usage:
@@ -24,8 +24,8 @@ except ImportError:
 # ------------------------------------------------------------------------------
 
 from kesslergame import Scenario, TrainerEnvironment, GraphicsType  # noqa: E402
-
-from scott_dick_controller import ScottDickController  # noqa: E402
+from ast_destroyer import AstDestroyer
+#from scott_dick_controller import ScottDickController  # noqa: E402
 from test_controller import TestController  # noqa: E402
 
 NUM_GAMES = int(sys.argv[1]) if len(sys.argv) > 1 else 5
@@ -62,9 +62,9 @@ totals: dict[str, dict[str, float]] = {}
 t_start = time.perf_counter()
 
 for g in range(1, NUM_GAMES + 1):
-    controllers = [ScottDickController(), TestController()]
+    controllers = [AstDestroyer(), TestController()]
     pre = time.perf_counter()
-    # Professor's controller prints a debug line every frame; swallow it.
+    # Suppress controller output during headless testing.
     with contextlib.redirect_stdout(io.StringIO()):
         score, perf_data = game.run(scenario=make_scenario(seed=g), controllers=controllers)
     elapsed = time.perf_counter() - pre
