@@ -92,8 +92,9 @@ BASELINE_GENES = [0.5, 0.5, 0.4, 0.55, 0.3, 0.75, 0.85, 1.0, 0.6, 0.4, 0.5,
 #   4. vs a bigger league incl. the strongest agent (Opus Two) on 10 map styles (24 x 25); chosen
 #      from the top 5 by an exam on held-out agents (Opus Three, Sonnet), held-out map styles and
 #      Thales' official example maps
+# Final V4-C: three perception genes refined by benchmark screening.
 BEST_GENES = [0.8249, 0.703, 0.0462, 0.4672, 0.2674, 1.0, 0.9949, 0.9613, 0.1826, 0.4198,
-              0.9015, 0.9641, 0.8174, 0.8262, 0.3128, 0.1379, 0.0, 0.0748, 0.4232, 0.6891,
+              0.9015, 0.9641, 0.8174, 0.8262, 0.3128, 0.06666666666666667, 0.0, 0.025, 0.4232, 0.4545454545454546,
               0.0, 0.6052]
 
 
