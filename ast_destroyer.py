@@ -3,9 +3,9 @@
 #
 # Genetic fuzzy tree controller for the Kessler game (version 2.4.0).
 #
-# Using it:   from team_controller import AstDestroyer   ->   controllers=[AstDestroyer(), ...]
+# Using it:   from ast_destroyer import AstDestroyer   ->   controllers=[AstDestroyer(), ...]
 #             Needs only kesslergame, scikit-fuzzy and numpy.
-# Retraining: python team_controller.py --train   (genetic algorithm, needs EasyGA; see the bottom)
+# Retraining: python ast_destroyer.py --train   (genetic algorithm, needs EasyGA; see the bottom)
 #
 # How the controller is organised
 # -------------------------------
@@ -487,7 +487,7 @@ class AstDestroyer(KesslerController):
               size, half, ship_r, max_thrust, max_turn, max_speed, drag, aim_turn):
         """Simulate 9 manoeuvres for plan_h seconds; return collision times and preferences.
 
-        Manoeuvres: thrust {forward, none, back} x turn {left, keep aiming, right}.
+        Maneuvres: thrust {forward, none, back} x turn {left, keep aiming, right}.
         """
         p = self.p
         # while invulnerable, look past the end of the invulnerable window so we use it to escape
@@ -760,7 +760,7 @@ class AstDestroyer(KesslerController):
 # ==========================================================================================
 # Training and evaluation (only used when this file is run directly; the game never calls it)
 # ==========================================================================================
-# Run `python team_controller.py --train` to retune the genes (about an hour on 8+ CPU cores).
+# Run `python ast_destroyer.py --train` to retune the genes (about an hour on 8+ CPU cores).
 # Needs EasyGA:  pip install --no-deps EasyGA tabulate
 # Training opponents: test_controller.py (Kessler example, same folder) and a frozen copy of this
 # agent.  Our final genes also came from training against a league of separately built practice
@@ -1094,9 +1094,9 @@ if __name__ == "__main__":
     ap.add_argument("--workers", type=int, default=None, help="worker processes (default: all cores but one)")
     a = ap.parse_args()
     if not a.train:
-        print("This file is the agent.  To play:  from team_controller import AstDestroyer")
+        print("This file is the agent.  To play:  from ast_destroyer import AstDestroyer")
         print("                                   controllers=[AstDestroyer(), TestController()]")
-        print("To retrain its genes with the genetic algorithm:  python team_controller.py --train")
+        print("To retrain its genes with the genetic algorithm:  python ast_destroyer.py --train")
         print("(needs EasyGA: pip install --no-deps EasyGA tabulate; takes about an hour)")
     else:
         best = run_ga(a.pop, a.gens, a.workers)
