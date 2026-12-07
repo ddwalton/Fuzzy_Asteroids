@@ -34,7 +34,7 @@ Import `AstDestroyer` from `ast_destroyer.py` and pass it into your Kessler Game
 ```python
 from ast_destroyer import AstDestroyer
 
-# Uses the GA-tuned BEST_GENES by default
+# Uses the GA-derived, benchmark-refined BEST_GENES by default
 controller = AstDestroyer()
 
 # Pass into KesslerGame.run(...)
@@ -103,7 +103,7 @@ Evaluating `scikit-fuzzy` control simulations frame-by-frame is too slow for rea
 
 ## Genetic Optimization
 
-The controller exposes **22 normalized genes** in $[0, 1]$ (`GENE_SPEC`), decoded linearly to physical ranges by `decode(genes)`. `BEST_GENES` was evolved with `EasyGA` across four training stages (24 individuals $\times$ 25 generations per stage):
+The controller exposes **22 normalized genes** in $[0, 1]$ (`GENE_SPEC`), decoded linearly to physical ranges by `decode(genes)`. The original `BEST_GENES` vector was evolved with `EasyGA` across four training stages (24 individuals $\times$ 25 generations per stage):
 
 1. **Stage 1 (Bootstrapping):** Trained against `test_controller` and a frozen copy of `BASELINE_GENES`, improving fitness from $0.210$ to $0.338$.
 2. **Stage 2 (Self-Play Fine-Tuning):** Fine-tuned against the Stage 1 champion; no further improvement was observed, so the champion was retained.
@@ -149,3 +149,7 @@ Values not exposed directly in `game_state` are configured at the top of `ast_de
 * `MINE_ESCAPE`: $2.0\text{ s}$ (lead time before detonation to begin escaping)
 * `MINE_CLEARANCE`: $25.0\text{ m}$ (extra safety buffer outside blast radius)
 * `PLAN_STEP`: $0.1\text{ s}$ (dodge-planner time discretization)
+
+## Performance-tested V4-C controller
+
+The default controller retains the original GA-derived fuzzy tree, with a periodic collision prediction correction and three perception genes refined through benchmark screening. See [Performance report](PERFORMANCE_REPORT.md) for results, trade-offs and verification; see [Benchmark documentation](benchmarks/README.md) for reproduction commands. The original GA training procedure remains available. V4-C is a proposed improvement for team review, not a claim of universal superiority.

@@ -1,0 +1,5 @@
+case,opponent,seed,reverse,version,hits,shots,bullets_hit,accuracy,deaths,eliminated,opponent_hits,win,tie,sim_time,stop,wall_seconds
+standard,test,1001,True,modified,369,409,349,0.8533007334963325,0,0,31,1,0,45.899999999999956,no_asteroids,3.2428499999950873
+standard,test,1001,True,original,369,409,349,0.8533007334963325,0,0,31,1,0,45.899999999999956,no_asteroids,3.004397099997732
+standard,test,1002,False,original,369,385,347,0.9012987012987013,0,0,31,1,0,42.26666666666683,no_asteroids,3.050078999993275
+standard,test,1002,False,modified,369,385,347,0.9012987012987013,0,0,31,1,0,42.26666666666683,no_asteroids,3.1981510000041453
